@@ -214,9 +214,9 @@
           <div>
             <label for="iters">Key stretching</label>
             <select id="iters">
-              <option value="100000">100k rounds (fast)</option>
-              <option value="600000" selected>600k rounds</option>
-              <option value="1500000">1.5M rounds (slow)</option>
+              <option value="15">scrypt, 32 MB (fast)</option>
+              <option value="17" selected>scrypt, 128 MB</option>
+              <option value="18">scrypt, 256 MB (strong)</option>
             </select>
           </div>
           <div>
@@ -297,7 +297,7 @@
     <h2 class="sec">How the layers work</h2>
     <p class="sec">The security comes from standard, audited cryptography. The biology is camouflage and resilience on top.</p>
     <div class="layers">
-      <div class="layer"><span class="bio">Lock</span><h3>AES-256-GCM</h3><p>Your passphrase is stretched with PBKDF2 into keys. The message is encrypted and authenticated, so any tampering that can't be repaired is detected.</p></div>
+      <div class="layer"><span class="bio">Lock</span><h3>AES-256-GCM</h3><p>Your passphrase is stretched with memory-hard scrypt into keys. The message is encrypted and authenticated, so any tampering that can't be repaired is detected.</p></div>
       <div class="layer"><span class="bio">Fresh every time</span><h3>Salt, nonce, padding</h3><p>Each encode uses new random values, and lengths are rounded up, so the same message never produces the same gene twice.</p></div>
       <div class="layer"><span class="bio">DNA repair</span><h3>Reed-Solomon</h3><p>Parity bytes let the decoder fix damaged bytes, like the cell's repair machinery fixing mismatched bases.</p></div>
       <div class="layer"><span class="bio">Degenerate code</span><h3>Synonymous codons</h3><p>Each amino acid has several codons. The encoder picks one at random, so silent mutations change nothing.</p></div>
@@ -515,7 +515,7 @@
       if (state.mode === 'encode') {
         const opts = {
           ecc: Number($('ecc').value),
-          iterations: Number($('iters').value),
+          scryptLogN: Number($('iters').value),
           pad: Number($('pad').value),
           watermark: $('wm').value.trim(),
           format: $('fasta').checked ? 'fasta' : 'raw',

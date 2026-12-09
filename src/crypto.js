@@ -6,8 +6,40 @@ const subtle = () => {
   return c.subtle;
 };
 
+import { scryptAsync } from '@noble/hashes/scrypt';
+
 const enc = new TextEncoder();
 export const utf8 = (s) => enc.encode(s);
+
+/** scrypt (r = 8, p = 1) → raw bytes. Memory use is 128 · 2^logN · 8 bytes. */
+export async function scrypt(passphrase, salt, logN, bytes) {
+  const pw = enc.encode(String(passphrase).normalize('NFC'));
+  return scryptAsync(pw, salt, { N: 2 ** logN, r: 8, p: 1, dkLen: bytes, maxmem: 2 ** 31 });
+}
+
+/** Compress with raw DEFLATE (CompressionStream, in browsers and Node 18+). */
+export async function deflate(data) {
+  const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** Decompress raw DEFLATE, refusing to produce more than maxBytes. */
+export async function inflate(data, maxBytes) {
+  const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error('decompressed data exceeds the size limit');
+    }
+    parts.push(value);
+  }
+  return concat(...parts);
+}
 
 export function concat(...parts) {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));

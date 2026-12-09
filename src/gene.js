@@ -162,7 +162,8 @@ export async function encodeGene(input, o) {
       mode: 'gene',
       version: 2,
       encryption: h.mode,
-      recipients: h.recipients,
+      recipientsAtMost: h.recipients,
+      kdf: h.kdf,
       signed: !!opts.signWith,
       inputBytes: payload.data.length,
       ciphertextBytes: ciphertext.length,
@@ -192,7 +193,11 @@ function tryPreamble(seq) {
 
 /** True if the sequence looks like a Genome Cipher gene (v1 or v2). */
 export function isGene(seq) {
-  return seq.toUpperCase().startsWith(LEADER) && /(TAA|TAG|TGA)AATAAAA{12}$/i.test(seq);
+  const s = seq.toUpperCase();
+  if (s.length < 12 + 96 + TRAILER_LEN) return false;
+  const mismatches = (a, b) => [...a].reduce((n, c, i) => n + (c !== b[i]), 0);
+  // Tolerate point mutations in the fixed leader or poly-A tail.
+  return mismatches(s.slice(0, 12), LEADER) <= 4 || mismatches(s.slice(-18), POLYA_SIGNAL + 'A'.repeat(12)) <= 4;
 }
 
 export async function decodeGene(sequence, keyOrOpts) {
@@ -298,14 +303,18 @@ export function inspectGene(seq) {
     try {
       const hr = readPublic(s, pre.end, headerLength(pre.recipients), HEADER_REGION_ECC);
       const h = parseHeader(hr.data);
-      return { version: 2, encryption: h.mode, recipients: h.recipients, iterations: h.mode === 'passphrase' ? h.iterations : undefined, ecc: pre.ecc, headerRepairs: pre.corrected + hr.corrected };
+      const info = { version: 2, encryption: h.mode, ecc: pre.ecc, headerRepairs: pre.corrected + hr.corrected };
+      if (h.mode === 'recipients') info.recipientsAtMost = h.recipients;
+      else if (h.kdf === 'scrypt') Object.assign(info, { kdf: 'scrypt', scryptLogN: h.scryptLogN });
+      else Object.assign(info, { kdf: 'pbkdf2', iterations: h.iterations });
+      return info;
     } catch (e) {
       return { version: 2, error: e.message };
     }
   }
   try {
     const r = readPublic(s, LEADER.length, V1.HEADER_LEN, V1.HEADER_ECC);
-    return { version: r.data[0], encryption: 'passphrase', iterations: r.data[1] * 10_000, ecc: r.data[2], headerRepairs: r.corrected };
+    return { version: r.data[0], encryption: 'passphrase', kdf: 'pbkdf2', iterations: r.data[1] * 10_000, ecc: r.data[2], headerRepairs: r.corrected };
   } catch {
     return { error: 'Header could not be read.' };
   }

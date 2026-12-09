@@ -31,7 +31,11 @@ Encode options
   -f, --fasta                 gene: FASTA output
       --csv                   pool: CSV for ordering oligos
   -w, --watermark <text>      gene: public case watermark
-      --ecc <n> --iterations <n> --pad <n> --redundancy <x>
+      --ecc <n> --pad <n> --redundancy <x>
+      --scrypt-logn <n>       passphrase strength: scrypt cost 10–20 (default 17 = 128 MB)
+      --kdf pbkdf2            use PBKDF2 instead of scrypt (with --iterations <n>)
+      --no-compress           never compress before encrypting
+      --exact-recipients      don't add decoys that hide the recipient count
 
 Common
   -i, --input <file>   -o, --output <file>
@@ -66,6 +70,10 @@ const { values: o, positionals } = parseArgs({
     iterations: { type: 'string' },
     pad: { type: 'string' },
     redundancy: { type: 'string' },
+    'scrypt-logn': { type: 'string' },
+    kdf: { type: 'string' },
+    'no-compress': { type: 'boolean' },
+    'exact-recipients': { type: 'boolean' },
     count: { type: 'string' },
     identity: { type: 'string' },
     key: { type: 'string' },
@@ -163,6 +171,10 @@ const commands = {
       iterations: num('iterations', o.iterations),
       pad: num('pad', o.pad),
       redundancy: num('redundancy', o.redundancy, false),
+      scryptLogN: num('scrypt-logn', o['scrypt-logn']),
+      kdf: o.kdf,
+      compress: o['no-compress'] ? false : undefined,
+      hideRecipientCount: o['exact-recipients'] ? false : undefined,
       protein: o.protein,
       filename: mode === 'glow' ? undefined : filename,
     };
@@ -188,6 +200,7 @@ const commands = {
       creds = { passphrase: await passphrase(false) };
     }
     if (o.iterations) creds.iterations = num('iterations', o.iterations);
+    if (o['scrypt-logn']) creds.scryptLogN = num('scrypt-logn', o['scrypt-logn']);
     let r;
     try {
       r = await gc.decodeDetailed(text, creds);

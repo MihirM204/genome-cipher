@@ -3,7 +3,7 @@ import pytest
 import genome_cipher as gc
 from genome_cipher.rs import rs_encode, rs_decode
 
-F = {"iterations": 10_000}
+F = {"scrypt_log_n": 10}
 
 
 def test_prng_reference_values():

@@ -23,7 +23,16 @@ test('encrypts to several recipients; each can read it, others cannot', async ()
   await assert.rejects(gc.decode(seq, 'a passphrase'), { code: 'NEEDS_IDENTITY' });
   const info = gc.inspect(seq);
   assert.equal(info.encryption, 'recipients');
-  assert.equal(info.recipients, 2);
+  assert.equal(info.recipientsAtMost, 2);
+});
+
+test('decoy stanzas hide the exact recipient count', async () => {
+  const ids = await Promise.all([1, 2, 3].map(() => gc.generateIdentity()));
+  const seq = await gc.encode('three of us', null, { recipients: ids.map((i) => i.publicKey) });
+  assert.equal(gc.inspect(seq).recipientsAtMost, 4);
+  for (const i of ids) assert.equal(await gc.decode(seq, i.secret), 'three of us');
+  const exact = await gc.encode('x', null, { recipients: ids.map((i) => i.publicKey), hideRecipientCount: false });
+  assert.equal(gc.inspect(exact).recipientsAtMost, 3);
 });
 
 test('signatures identify the sender and survive mutations', async () => {
@@ -37,10 +46,10 @@ test('signatures identify the sender and survive mutations', async () => {
 });
 
 test('passphrase mode can be signed too; unsigned messages report no signature', async () => {
-  const s = await gc.decodeDetailed(await gc.encode('hi', 'pw', { iterations: 10_000, signWith: bob.secret }), 'pw');
+  const s = await gc.decodeDetailed(await gc.encode('hi', 'pw', { scryptLogN: 10, signWith: bob.secret }), 'pw');
   assert.equal(s.signature.valid, true);
   assert.equal(s.signature.publicKey, bob.publicKey);
-  const u = await gc.decodeDetailed(await gc.encode('hi', 'pw', { iterations: 10_000 }), 'pw');
+  const u = await gc.decodeDetailed(await gc.encode('hi', 'pw', { scryptLogN: 10 }), 'pw');
   assert.equal(u.signature, null);
 });
 

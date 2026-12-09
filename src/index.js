@@ -62,7 +62,9 @@ export async function encodeDetailed(input, key, options = {}) {
   if (mode === 'glow') {
     if (o.recipients?.length) throw new GenomeCipherError('INPUT', 'Glow mode supports passphrases only (public keys do not fit in one protein).');
     if (o.signWith) throw new GenomeCipherError('INPUT', 'Glow mode cannot carry a signature (it does not fit in one protein).');
-    const r = await hideInGene(input, o.passphrase, { protein: o.protein, iterations: o.iterations });
+    const g = { protein: o.protein, kdf: o.kdf, scryptLogN: o.scryptLogN, iterations: o.iterations };
+    for (const k of Object.keys(g)) if (g[k] === undefined) delete g[k];
+    const r = await hideInGene(input, o.passphrase, g);
     return { ...r, raw: r.sequence };
   }
   throw new GenomeCipherError('INPUT', `Unknown mode "${mode}". Use gene, glow or pool.`);
@@ -97,7 +99,11 @@ export async function decodeDetailed(text, key) {
   const mode = creds.mode || detectMode(text);
   if (mode === 'pool') return decodePool(text, creds);
   if (mode === 'gene') return decodeGene(text, creds);
-  if (mode === 'glow') return revealFromGene(text, creds.passphrase, { iterations: creds.iterations });
+  if (mode === 'glow') {
+    const g = { kdf: creds.kdf, scryptLogN: creds.scryptLogN, iterations: creds.iterations };
+    for (const k of Object.keys(g)) if (g[k] === undefined) delete g[k];
+    return revealFromGene(text, creds.passphrase, g);
+  }
   throw new GenomeCipherError('FORMAT', 'This does not look like Genome Cipher output (gene, glowing gene or oligo pool).');
 }
 

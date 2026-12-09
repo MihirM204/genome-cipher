@@ -2,7 +2,7 @@
 
 This document defines every byte and base that Genome Cipher writes, so independent implementations can interoperate. The JavaScript library (`src/`) and the Python port (`python/`) both follow it, and the cross-language tests check that they agree.
 
-Version 2 adds public-key encryption, signatures and two new ways to write data as DNA. Readers must still accept version 1 genes (see [Version 1](#version-1-read-only)).
+Version 2 adds public-key encryption, signatures and two new ways to write data as DNA. Revision 2.1 adds scrypt, compression, decoy recipient stanzas and masked pool droplets. All of these are marked **(2.1)**; readers must accept both the 2.1 and earlier encodings. Readers must also still accept version 1 genes (see [Version 1](#version-1-read-only)). Decryption test vectors are in `test/vectors/`.
 
 ## Contents
 
@@ -50,9 +50,9 @@ The header is public. It is also the AES-GCM associated data, so any change to i
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | version = `2` |
-| 1 | 1 | mode: `1` = passphrase, `2` = recipients |
-| 2 | 1 | passphrase mode: PBKDF2 iterations ÷ 10,000 (1–255); otherwise `0` |
-| 3 | 1 | recipients mode: recipient count `n` (1–32); otherwise `0` |
+| 1 | 1 | mode: `1` = passphrase with PBKDF2, `2` = recipients, `3` = passphrase with scrypt **(2.1)** |
+| 2 | 1 | mode 1: PBKDF2 iterations ÷ 10,000 (1–255). Mode 3: scrypt cost log₂N (10–20). Otherwise `0` |
+| 3 | 1 | mode 2: stanza count `n` (1–32), including decoys. Otherwise `0` |
 | 4 | 16 | salt |
 | 20 | 12 | AES-GCM nonce |
 | 32 | 80 × n | recipient stanzas |
@@ -61,7 +61,15 @@ Header length is `32 + 80n`.
 
 ### Keys
 
-**Passphrase mode**
+**Passphrase mode, scrypt (mode 3, the default) (2.1)**
+
+```
+bits = scrypt(NFC(passphrase), salt, N = 2^(header[2]), r = 8, p = 1, 64 bytes)
+```
+
+Writers default to log₂N = 17 (128 MB). Readers must reject log₂N outside 10–20 before doing any work, so a hostile header cannot demand more than 1 GB of memory.
+
+**Passphrase mode, PBKDF2 (mode 1)**
 
 ```
 bits = PBKDF2-HMAC-SHA256(NFC(passphrase), salt, iterations, 64 bytes)
@@ -84,6 +92,8 @@ stanza    = eph.public (32) || AES-256-GCM(kek, nonce = 0¹², aad = header[0..3
 
 A reader tries each stanza with its own X25519 key and uses the first one that authenticates. Stanzas do not name their recipient.
 
+**Decoys (2.1).** By default, writers round the stanza count up to the next power of two by adding 80-byte stanzas of random bytes, and shuffle the order. Decoys are indistinguishable from real stanzas, so the header shows only an upper bound on the number of recipients. Readers need no special handling: decoys never authenticate.
+
 Then `aesKey = bits[0..32)` and `structKey = bits[32..64)`. The structure key drives gene-mode layout only.
 
 ### Frame
@@ -93,7 +103,7 @@ The frame is the plaintext inside the encryption.
 | Field | Size |
 |---|---|
 | kind: `0` bytes, `1` UTF-8 text, `2` file | 1 |
-| flags: bit 0 = signed | 1 |
+| flags: bit 0 = signed; bit 1 = data is raw-DEFLATE compressed **(2.1)** | 1 |
 | data length `len` | 4 |
 | file name length `m` | 1 |
 | file name, UTF-8 | m |
@@ -109,6 +119,8 @@ Ed25519-Sign("genome-cipher/v2/sig" || header || body) (64)
 ```
 
 Readers report the signer's public key and whether the signature is valid. Deciding whether to trust that key is up to the reader.
+
+**Compression (2.1).** Writers may compress the data with raw DEFLATE (RFC 1951) when it is at least 64 bytes and compression makes it smaller. They then set flag bit 1, and `len` is the compressed length. The signature covers the body as stored, compressed or not. Readers must refuse to expand compressed data beyond 256 MB.
 
 ### Encryption
 
@@ -170,12 +182,13 @@ A short passphrase-protected message hidden in the synonymous codons of a real p
 
 ```
 salt  = 8 random bytes
-key   = PBKDF2-HMAC-SHA256(NFC(passphrase), salt, 600,000, 32 bytes)
+key   = scrypt(NFC(passphrase), salt, N = 2^17, r = 8, p = 1, 32 bytes)      (2.1)
+        or, before 2.1: PBKDF2-HMAC-SHA256(NFC(passphrase), salt, 600,000, 32 bytes)
 frame = len(message) (1) || message || random bytes, to L − 16 bytes
 data  = salt || AES-256-GCM(key, nonce = 0¹², no aad, frame) with a 64-bit tag
 ```
 
-The iteration count is not stored. Readers assume 600,000 unless told otherwise.
+Glow mode has no header, so the key-stretching method and cost are not stored. Readers try scrypt with log₂N = 17 first, then PBKDF2 with 600,000 iterations, unless told otherwise.
 
 **Writing.** `X = data` as an integer. Add `256^L × r`, with `r` uniform in `[0, ⌊N / 256^L⌋)`, so the top digits are uniform too. Then, for each amino acid in order, take `d = X mod kᵢ`, write the `d`-th of its synonyms in **alphabetical** order (`A < C < G < T`), and set `X = ⌊X / kᵢ⌋`. Append `TAA`.
 
@@ -227,20 +240,25 @@ CDF[d] = round(round(Σ_{j≤d} w[j] / Σ w · 10⁹) × 4.294967296), and CDF[M
 ### Oligo layout
 
 ```
-payload  = u32(seed) || u16(K xor (seed mod 2¹⁶)) || droplet (24) || RS parity (6)   # 36 bytes
-payload  = payload xor W, where W[i] = splitmix32(0x67637031).next() mod 256, for i = 0..35
+masked   = droplet xor M, where M[i] = splitmix32(seed xor 0x6D61736B).next() mod 256, i = 0..23   (2.1)
+payload  = u32(seed) || u16(K xor (seed mod 2¹⁶)) || masked (24) || RS parity (6)     # 36 bytes
+payload  = payload xor W, where W[i] = splitmix32(0x67637032).next() mod 256, i = 0..35   (2.1)
 bases    = 2 bits per base, most significant first: 00 = A, 01 = C, 10 = G, 11 = T   # 144 bases
 oligo    = CTGACACTGATGCATCCGAA || bases || TCTGCAACGATCGTACTGAC                       # 184 bases
 ```
 
+The droplet mask means two fragments with identical droplet data never share their DNA, which keeps read grouping reliable in small pools.
+
+**Before 2.1**, droplets were not masked and the whitening seed was `0x67637031`. Readers try the 2.1 whitening first; if Reed-Solomon fails, they try the old whitening and skip unmasking. Wrong whitening essentially never passes Reed-Solomon, so the two cannot be confused.
+
 The flanking sequences are fixed. The second is the reverse complement of `GTCAGTACGATCGTTGCAGA`.
 
-**Encoder choices (not part of the format).** The reference encoder draws seeds at random and keeps only oligos with 40–60% GC, no run of more than 3 identical bases, and no BsaI or BsmBI site on either strand. It writes about `1.5K + 2` oligos by default.
+**Encoder choices (not part of the format).** The reference encoder draws seeds at random and keeps only oligos with 40–60% GC, no run of more than 3 identical bases, and no BsaI or BsmBI site on either strand. It writes about `1.5K + 8` oligos by default. The fixed margin matters for small pools, which compression often produces.
 
 ### Decoding
 
 1. For each read, try both strands. A read is usable when it is within one base of 184 long and either flank is within 5 mismatches.
-2. Decode the 144-base middle: un-whiten it, then RS-correct it. If it is one base too long or too short, try every single-base deletion or insertion, and accept a repair that RS confirms with at most one further correction.
+2. Decode the 144-base middle: un-whiten it, RS-correct it and unmask the droplet. If it is one base too long or too short, try every single-base deletion or insertion, and accept a repair that RS confirms with at most one further correction.
 3. Group reads that still fail by shared 8-mers, build an alignment consensus per group, and decode that.
 4. Take the most common `K`. For each seed, take the most common droplet. Solve the system by peeling, then Gaussian elimination over GF(2), with the precode checks added as equations whose right-hand side is zero.
 5. Join the `K` source chunks, read the length prefix, and open the envelope.
@@ -264,7 +282,8 @@ The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The
 
 **Protects against**
 
-- **Reading without the key:** AES-256-GCM, with PBKDF2 (600,000 rounds by default) or X25519 key agreement.
+- **Reading without the key:** AES-256-GCM, with memory-hard scrypt (128 MB by default) or X25519 key agreement.
+- **Learning the exact number of recipients:** decoy stanzas round it up to a power of two.
 - **Undetected tampering:** any change that error correction cannot undo fails authentication.
 - **Spotting repeated messages:** fresh salt and nonce, random synonymous codons, random padding.
 - **Learning exact length:** gene and pool frames are padded to 64 bytes by default.
@@ -273,11 +292,12 @@ The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The
 
 **Does not protect against**
 
-- **Weak passphrases.** PBKDF2 slows guessing but cannot save a short or common one.
-- **Someone who knows the format.** Gene leaders, preambles and trailers are recognisable. Headers reveal the mode, iteration count, ECC level and number of recipients. The biology is camouflage, not secrecy.
+- **Weak passphrases.** scrypt makes guessing slow and memory-hungry, but cannot save a short or common passphrase.
+- **Compression side channels.** Compressed size reveals something about content. Padding blunts this; if an attacker can mix chosen text into a message with a secret and observe output sizes, disable compression.
+- **Someone who knows the format.** Gene leaders, preambles and trailers are recognisable. Headers reveal the mode, key-stretching cost, ECC level and an upper bound on the number of recipients. The biology is camouflage, not secrecy.
 - **Glow-mode detection by statistics.** Synonymous codons are chosen uniformly rather than with a real organism's codon bias, so careful analysis can tell a glowing gene from a natural one. The 64-bit tag also gives weaker forgery resistance than the full 128-bit tag.
 - **Insertions and deletions in gene and glow modes.** These shift the reading frame and break decoding.
-- **Hiding who a message is for.** Recipient stanzas are anonymous, but their count is public.
+- **Forward secrecy.** A leaked private key exposes every message encrypted to it.
 - **Watermark privacy.** It is public by design.
 
-The code has not had an independent security audit.
+The code has not had an independent security audit. See [SECURITY.md](SECURITY.md).

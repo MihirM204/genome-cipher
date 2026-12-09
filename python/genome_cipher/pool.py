@@ -197,15 +197,26 @@ def solve(droplets, source_k):
         pivots[c] = r
         r += 1
     for c, rr in pivots.items():
-        chunks[unknown[c]] = bytes(rows[rr][1])
-        solved += 1
+        if rows[rr][0] == 1 << c:  # determined only if no free column remains
+            chunks[unknown[c]] = bytes(rows[rr][1])
+            solved += 1
     return done()
 
 
 # ------------------------------------------------------------ oligos
 
-_w = prng(0x67637031)
-WHITEN = bytes(_w() & 255 for _ in range(PAYLOAD_BYTES))
+def _whitening(seed):
+    g = prng(seed)
+    return bytes(g() & 255 for _ in range(PAYLOAD_BYTES))
+
+
+WHITEN = _whitening(0x67637032)
+WHITEN_LEGACY = _whitening(0x67637031)  # pools made before droplet masking
+
+
+def _droplet_mask(seed):
+    g = prng((seed ^ 0x6D61736B) & M32)
+    return bytes(g() & 255 for _ in range(CHUNK))
 _BASE = {"A": 0, "C": 1, "G": 2, "T": 3}
 
 
@@ -226,10 +237,10 @@ def _screen(o, min_gc, max_gc, max_run):
 
 
 def encode_pool(data, passphrase=None, *, recipients=None, sign_with=None, redundancy=0.5, iterations=600_000, pad=64,
-                min_gc=0.4, max_gc=0.6, max_run=3, filename=None) -> list[str]:
+                min_gc=0.4, max_gc=0.6, max_run=3, filename=None, **seal_opts) -> list[str]:
     kind, payload, fname = to_payload(data, filename)
     header, ct, _ = seal(kind, payload, fname, passphrase=passphrase, recipients=recipients, sign_with=sign_with,
-                         iterations=iterations, pad=pad)
+                         iterations=iterations, pad=pad, **seal_opts)
     env = header + ct
     stream = struct.pack(">I", len(env)) + env
     stream += bytes(-len(stream) % CHUNK)
@@ -237,7 +248,7 @@ def encode_pool(data, passphrase=None, *, recipients=None, sign_with=None, redun
     if K > 65535:
         raise GenomeCipherError("INPUT", "Input is too large for one pool (about 1.5 MB maximum).")
     chunks = intermediate([stream[i * CHUNK : (i + 1) * CHUNK] for i in range(K)])
-    want = math.ceil(K * (1 + redundancy)) + 2
+    want = math.ceil(K * (1 + redundancy)) + 8  # small pools need a fixed margin
     oligos, used, tried = [], set(), 0
     while len(oligos) < want:
         tried += 1
@@ -247,7 +258,8 @@ def encode_pool(data, passphrase=None, *, recipients=None, sign_with=None, redun
         if s in used:
             continue
         used.add(s)
-        msg = struct.pack(">IH", s, K ^ (s & 0xFFFF)) + make_droplet(chunks, s)
+        drop = bytes(a ^ b for a, b in zip(make_droplet(chunks, s), _droplet_mask(s)))
+        msg = struct.pack(">IH", s, K ^ (s & 0xFFFF)) + drop
         cw = bytes(a ^ b for a, b in zip(rs_encode(msg, PARITY), WHITEN))
         o = FWD + _to_bases(cw) + REV_RC
         if _screen(o, min_gc, max_gc, max_run):
@@ -265,16 +277,20 @@ def _hamming(a, b):
 
 
 def _decode_payload(seg):
-    b = _to_bytes(seg)
-    if b is None:
+    raw = _to_bytes(seg)
+    if raw is None:
         return None
-    b = bytes(x ^ y for x, y in zip(b, WHITEN))
-    try:
-        data, corrected = rs_decode(b, PARITY)
-    except RSError:
-        return None
-    seed, k = struct.unpack(">IH", data[:6])
-    return {"seed": seed, "K": k ^ (seed & 0xFFFF), "data": data[6:], "corrected": corrected}
+    for whiten, masked in ((WHITEN, True), (WHITEN_LEGACY, False)):
+        try:
+            data, corrected = rs_decode(bytes(x ^ y for x, y in zip(raw, whiten)), PARITY)
+        except RSError:
+            continue
+        seed, k = struct.unpack(">IH", data[:6])
+        drop = data[6:]
+        if masked:
+            drop = bytes(a ^ b for a, b in zip(drop, _droplet_mask(seed)))
+        return {"seed": seed, "K": k ^ (seed & 0xFFFF), "data": drop, "corrected": corrected}
+    return None
 
 
 def parse_read(read: str):

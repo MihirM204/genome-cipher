@@ -9,6 +9,7 @@ import os
 import secrets
 import struct
 import unicodedata
+import zlib
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -81,6 +82,16 @@ def codons_to_bytes(codons: list[str], alphabet: list[str]) -> bytes:
 def pbkdf2(passphrase: str, salt: bytes, iterations: int, length: int) -> bytes:
     pw = unicodedata.normalize("NFC", passphrase).encode()
     return hashlib.pbkdf2_hmac("sha256", pw, salt, iterations, length)
+
+
+SCRYPT_DEFAULT, SCRYPT_MIN, SCRYPT_MAX = 17, 10, 20
+MAX_INFLATE = 256 * 1024 * 1024
+
+
+def scrypt(passphrase: str, salt: bytes, log_n: int, length: int) -> bytes:
+    pw = unicodedata.normalize("NFC", passphrase).encode()
+    n = 2**log_n
+    return hashlib.scrypt(pw, salt=salt, n=n, r=8, p=1, dklen=length, maxmem=128 * 8 * n + 2**24)
 
 
 def hkdf(ikm: bytes, salt: bytes, info: str, length: int) -> bytes:
@@ -336,37 +347,58 @@ def _sig_message(header: bytes, body: bytes) -> bytes:
 
 
 def seal(kind: int, data: bytes, filename=None, *, passphrase=None, recipients=None, sign_with=None,
-         iterations=600_000, pad=64):
+         iterations=600_000, pad=64, kdf="scrypt", scrypt_log_n=SCRYPT_DEFAULT, hide_recipient_count=True,
+         compress=True):
     """Returns (header, ciphertext, struct_key)."""
     salt, nonce = os.urandom(16), os.urandom(12)
     if recipients:
         if len(recipients) > 32:
             raise GenomeCipherError("INPUT", "At most 32 recipients.")
         recips = [parse_public_key(r) for r in recipients]
-        fixed = bytes([2, 2, 0, len(recips)]) + salt + nonce
+        total = len(recips)
+        if hide_recipient_count:
+            total = 1
+            while total < len(recips):
+                total *= 2
+        fixed = bytes([2, 2, 0, total]) + salt + nonce
         file_key = os.urandom(32)
-        stanzas = b""
+        stanzas = []
         for r in recips:
             eph = X25519PrivateKey.generate()
             eph_pub = eph.public_key().public_bytes(_RAW, _RAWPUB)
             shared = eph.exchange(X25519PublicKey.from_public_bytes(r["x_pub"]))
             kek = hkdf(shared, eph_pub + r["x_pub"], "genome-cipher/v2/wrap", 32)
-            stanzas += eph_pub + AESGCM(kek).encrypt(ZERO_NONCE, file_key, fixed)
-        header = fixed + stanzas
+            stanzas.append(eph_pub + AESGCM(kek).encrypt(ZERO_NONCE, file_key, fixed))
+        while len(stanzas) < total:
+            stanzas.append(os.urandom(STANZA))  # decoys hide the exact recipient count
+        secrets.SystemRandom().shuffle(stanzas)
+        header = fixed + b"".join(stanzas)
         bits = hkdf(file_key, salt, "genome-cipher/v2/keys", 64)
     else:
         if not passphrase:
             raise GenomeCipherError("INPUT", "A passphrase or at least one recipient is required.")
-        units = min(255, max(1, round(iterations / 10_000)))
-        header = bytes([2, 1, units, 0]) + salt + nonce
-        bits = pbkdf2(passphrase, salt, units * 10_000, 64)
+        if kdf == "pbkdf2":
+            units = min(255, max(1, round(iterations / 10_000)))
+            header = bytes([2, 1, units, 0]) + salt + nonce
+            bits = pbkdf2(passphrase, salt, units * 10_000, 64)
+        else:
+            if not (SCRYPT_MIN <= scrypt_log_n <= SCRYPT_MAX):
+                raise GenomeCipherError("INPUT", f"scrypt_log_n must be from {SCRYPT_MIN} to {SCRYPT_MAX}.")
+            header = bytes([2, 3, scrypt_log_n, 0]) + salt + nonce
+            bits = scrypt(passphrase, salt, scrypt_log_n, 64)
     aes_key, struct_key = bits[:32], bits[32:]
 
     name = (filename or "").encode()
     if len(name) > 255:
         raise GenomeCipherError("INPUT", "File name is longer than 255 bytes.")
     signer = parse_identity(sign_with) if sign_with else None
-    body = bytes([kind, 1 if signer else 0]) + struct.pack(">I", len(data)) + bytes([len(name)]) + name + data
+    compressed = False
+    if compress and len(data) >= 64:
+        c = zlib.compressobj(9, zlib.DEFLATED, -15)
+        z = c.compress(data) + c.flush()
+        if len(z) < len(data):
+            data, compressed = z, True
+    body = bytes([kind, (1 if signer else 0) | (2 if compressed else 0)]) + struct.pack(">I", len(data)) + bytes([len(name)]) + name + data
     frame = body
     if signer:
         priv = serialization.load_der_private_key(signer["ed_priv"], None)
@@ -381,15 +413,19 @@ def parse_header(b: bytes) -> dict:
         raise GenomeCipherError("FORMAT", "Envelope header is truncated.")
     if b[0] != 2:
         raise GenomeCipherError("FORMAT", f"Unsupported format version {b[0]}.")
-    if b[1] not in (1, 2):
+    if b[1] not in (1, 2, 3):
         raise GenomeCipherError("FORMAT", "Unknown encryption mode.")
+    if b[1] == 3 and not (SCRYPT_MIN <= b[2] <= SCRYPT_MAX):
+        raise GenomeCipherError("FORMAT", "Header has an unsupported scrypt cost.")
     n = b[3] if b[1] == 2 else 0
     if n > 32 or (b[1] == 2 and n == 0):
         raise GenomeCipherError("FORMAT", "Invalid recipient count.")
     length = header_length(n)
     if len(b) < length:
         raise GenomeCipherError("FORMAT", "Envelope header is truncated.")
-    return {"mode": "passphrase" if b[1] == 1 else "recipients", "iterations": b[2] * 10_000, "recipients": n,
+    return {"mode": "recipients" if b[1] == 2 else "passphrase",
+            "kdf": {1: "pbkdf2", 3: "scrypt"}.get(b[1]), "iterations": b[2] * 10_000 if b[1] == 1 else None,
+            "scrypt_log_n": b[2] if b[1] == 3 else None, "recipients": n,
             "salt": b[4:20], "nonce": b[20:32], "length": length, "bytes": bytes(b[:length])}
 
 
@@ -398,6 +434,9 @@ def unlock(h: dict, passphrase=None, identity=None):
     if h["mode"] == "passphrase":
         if not passphrase:
             raise GenomeCipherError("NEEDS_PASSPHRASE", "This sequence is locked with a passphrase.")
+        if h["kdf"] == "scrypt":
+            bits = scrypt(passphrase, h["salt"], h["scrypt_log_n"], 64)
+            return bits[:32], bits[32:]
         if h["iterations"] < 10_000:
             raise GenomeCipherError("FORMAT", "Header has an invalid iteration count.")
         bits = pbkdf2(passphrase, h["salt"], h["iterations"], 64)
@@ -416,10 +455,12 @@ def unlock(h: dict, passphrase=None, identity=None):
             continue
         bits = hkdf(file_key, h["salt"], "genome-cipher/v2/keys", 64)
         return bits[:32], bits[32:]
-    raise GenomeCipherError("AUTH_FAILED", "This sequence was not encrypted to your key.")
+    raise GenomeCipherError("AUTH_FAILED", "This sequence was not encrypted to your key, or it was changed beyond repair.")
 
 
 def open_payload(h: dict, aes_key: bytes, ciphertext: bytes) -> dict:
+    if len(ciphertext) < 16:
+        raise GenomeCipherError("AUTH_FAILED", AUTH_MESSAGE)
     buf = aes_decrypt(aes_key, h["nonce"], h["bytes"], ciphertext)
     if len(buf) < 7:
         raise GenomeCipherError("CORRUPT", "Decrypted payload is too short.")
@@ -432,6 +473,15 @@ def open_payload(h: dict, aes_key: bytes, ciphertext: bytes) -> dict:
         raise GenomeCipherError("CORRUPT", "Decrypted payload is malformed.")
     res = {"kind": {KIND_TEXT: "text", KIND_FILE: "file"}.get(kind, "bytes"), "bytes": bytes(buf[7 + name_len : body]),
            "filename": buf[7 : 7 + name_len].decode() if name_len else None, "signature": None}
+    if flags & 2:
+        try:
+            d = zlib.decompressobj(-15)
+            out = d.decompress(res["bytes"], MAX_INFLATE + 1)
+            if len(out) > MAX_INFLATE or d.unconsumed_tail or not d.eof:
+                raise zlib.error("too large or truncated")
+            res["bytes"] = out
+        except zlib.error:
+            raise GenomeCipherError("CORRUPT", "Compressed payload could not be expanded (corrupt or over the 256 MB limit).") from None
     if signed:
         blk = buf[body : body + SIG_BLOCK]
         x_pub, ed_pub, sig = blk[:32], blk[32:64], blk[64:]

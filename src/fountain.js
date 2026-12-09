@@ -195,8 +195,19 @@ export function solve(droplets, sourceK, chunkSize) {
     }
     pivotRow[c] = r++;
   }
+  // A pivot row determines its chunk only if no free (unpivoted) column remains in it.
   for (let c = 0; c < unknown.length; c++) {
-    if (pivotRow[c] !== -1) {
+    if (pivotRow[c] === -1) continue;
+    const bits = rows[pivotRow[c]].bits;
+    let ones = 0;
+    for (let k = 0; k < words && ones < 2; k++) {
+      let v = bits[k];
+      while (v && ones < 2) {
+        v &= v - 1;
+        ones++;
+      }
+    }
+    if (ones === 1) {
       chunks[unknown[c]] = rows[pivotRow[c]].data;
       solved++;
     }

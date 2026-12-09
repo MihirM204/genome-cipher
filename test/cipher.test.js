@@ -5,7 +5,7 @@ import * as gc from '../src/index.js';
 import { CODON_TO_AA, AA_TO_CODONS } from '../src/code.js';
 
 const KEY = 'mycelium-42';
-const FAST = { iterations: 10_000 }; // keep tests quick; default is 600k
+const FAST = { scryptLogN: 10 }; // keep tests quick; the default is 17 (128 MB)
 
 const exonText = (raw, segments) =>
   segments.filter((s) => s.type === 'exon').map((s) => raw.slice(s.start, s.end)).join('').toUpperCase();
@@ -131,12 +131,31 @@ test('reports bad input clearly', async () => {
 });
 
 test('inspect reads public header fields without the key', async () => {
-  const info = gc.inspect(await gc.encode('x', KEY, { iterations: 20_000, ecc: 32 }));
+  const info = gc.inspect(await gc.encode('x', KEY, { scryptLogN: 11, ecc: 32 }));
   assert.equal(info.mode, 'gene');
   assert.equal(info.version, 2);
   assert.equal(info.encryption, 'passphrase');
-  assert.equal(info.iterations, 20_000);
+  assert.equal(info.kdf, 'scrypt');
+  assert.equal(info.scryptLogN, 11);
   assert.equal(info.ecc, 32);
+  const old = gc.inspect(await gc.encode('x', KEY, { kdf: 'pbkdf2', iterations: 20_000 }));
+  assert.equal(old.kdf, 'pbkdf2');
+  assert.equal(old.iterations, 20_000);
+});
+
+test('compresses when it helps, and only then', async () => {
+  const text = 'The quick brown fox jumps over the lazy dog. '.repeat(100);
+  const small = await gc.encodeDetailed(text, KEY, FAST);
+  const plain = await gc.encodeDetailed(text, KEY, { ...FAST, compress: false });
+  assert.ok(small.stats.bases * 5 < plain.stats.bases);
+  assert.equal(await gc.decode(small.raw, KEY), text);
+  const random = crypto.getRandomValues(new Uint8Array(500));
+  assert.deepEqual(await gc.decodeBytes(await gc.encode(random, KEY, FAST), KEY), random);
+});
+
+test('refuses unsafe scrypt costs in both directions', async () => {
+  await assert.rejects(gc.encode('x', KEY, { scryptLogN: 9 }), { code: 'INPUT' });
+  await assert.rejects(gc.encode('x', KEY, { scryptLogN: 21 }), { code: 'INPUT' });
 });
 
 test('mutate preserves length and case', () => {
@@ -152,4 +171,11 @@ test('synthesis checker flags GC, runs and restriction sites', () => {
   const bad = gc.checkSynthesis('GGTCTCAAAAAAAAGGGGGGGGCCCCCCCC');
   assert.ok(bad.issues.some((i) => i.includes('BsaI')));
   assert.ok(bad.issues.some((i) => i.includes('run of 8')));
+});
+
+test('detects a gene even when its leader and tail are mutated', async () => {
+  const seq = await gc.encode('still a gene', KEY, FAST);
+  const broken = 'T' + seq.slice(1, 3) + 'A' + seq.slice(4, -5) + 'CCC' + seq.slice(-2);
+  assert.equal(gc.detectMode(broken), 'gene');
+  assert.equal(await gc.decode(broken, KEY), 'still a gene');
 });

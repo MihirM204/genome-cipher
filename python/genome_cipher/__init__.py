@@ -19,7 +19,7 @@ from .gene import encode_gene, decode_gene, inspect_gene, is_gene
 from .glow import hide_in_gene, reveal_from_gene, glow_capacity, translate, PROTEINS
 from .pool import encode_pool, decode_pool, pool_fasta, parse_read, looks_like_pool, prng, degree_cdf, neighbors
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 
 def encode(data, passphrase=None, *, mode="gene", recipients=None, sign_with=None, **opts) -> str:
@@ -58,7 +58,7 @@ def _creds(key, identity):
     return key, identity
 
 
-def decode_detailed(text: str, key=None, *, identity=None, iterations=None, mode=None) -> dict:
+def decode_detailed(text: str, key=None, *, identity=None, iterations=None, scrypt_log_n=None, kdf=None, mode=None) -> dict:
     """`key` is a passphrase or a secret identity (GC-SECRET-1-…)."""
     passphrase, identity = _creds(key, identity)
     mode = mode or detect_mode(text)
@@ -67,7 +67,8 @@ def decode_detailed(text: str, key=None, *, identity=None, iterations=None, mode
     if mode == "gene":
         return decode_gene(text, passphrase, identity)
     if mode == "glow":
-        return reveal_from_gene(text, passphrase, **({"iterations": iterations} if iterations else {}))
+        g = {k: v for k, v in {"iterations": iterations, "scrypt_log_n": scrypt_log_n, "kdf": kdf}.items() if v}
+        return reveal_from_gene(text, passphrase, **g)
     raise GenomeCipherError("FORMAT", "This does not look like Genome Cipher output (gene, glowing gene or oligo pool).")
 
 

@@ -52,12 +52,12 @@ def _read_public(seq, start, n_bytes, nsym):
 
 
 def encode_gene(data, passphrase=None, *, recipients=None, sign_with=None, ecc=16, iterations=600_000, pad=64,
-                watermark="", fasta=False, filename=None):
+                watermark="", fasta=False, filename=None, **seal_opts):
     if not (ecc == 0 or (2 <= ecc <= 128 and ecc % 2 == 0)):
         raise GenomeCipherError("INPUT", "ecc must be 0 or an even number from 2 to 128.")
     kind, payload, fname = to_payload(data, filename)
     header, ct, struct_key = seal(kind, payload, fname, passphrase=passphrase, recipients=recipients,
-                                  sign_with=sign_with, iterations=iterations, pad=pad)
+                                  sign_with=sign_with, iterations=iterations, pad=pad, **seal_opts)
     h = parse_header(header)
     preamble = bytes([2, ecc, h["recipients"], 0, 0, 0, 0, 0])
     alphabet = keyed_alphabet(keyed_stream(struct_key, "genome-cipher/v2/aa-map", 17))
@@ -118,7 +118,12 @@ def _preamble(seq):
 
 
 def is_gene(seq: str) -> bool:
-    return seq.upper().startswith(LEADER) and re.search(r"(TAA|TAG|TGA)AATAAAA{12}$", seq.upper()) is not None
+    s = seq.upper()
+    if len(s) < 12 + 96 + TRAILER_LEN:
+        return False
+    mism = lambda a, b: sum(x != y for x, y in zip(a, b))  # noqa: E731
+    # Tolerate point mutations in the fixed leader or poly-A tail.
+    return mism(s[:12], LEADER) <= 4 or mism(s[-18:], POLYA + "A" * 12) <= 4
 
 
 def decode_gene(text, passphrase=None, identity=None) -> dict:
@@ -186,15 +191,19 @@ def inspect_gene(seq: str) -> dict:
         try:
             hdr, f2, _ = _read_public(s, end, header_length(n), HEADER_ECC)
             h = parse_header(hdr)
-            out = {"version": 2, "encryption": h["mode"], "recipients": h["recipients"], "ecc": ecc, "headerRepairs": fixed + f2}
-            if h["mode"] == "passphrase":
-                out["iterations"] = h["iterations"]
+            out = {"version": 2, "encryption": h["mode"], "ecc": ecc, "headerRepairs": fixed + f2}
+            if h["mode"] == "recipients":
+                out["recipientsAtMost"] = h["recipients"]
+            elif h["kdf"] == "scrypt":
+                out.update(kdf="scrypt", scryptLogN=h["scrypt_log_n"])
+            else:
+                out.update(kdf="pbkdf2", iterations=h["iterations"])
             return out
         except (RSError, GenomeCipherError) as e:
             return {"version": 2, "error": str(e)}
     try:
         h, f, _ = _read_public(s, len(LEADER), 32, 8)
-        return {"version": h[0], "encryption": "passphrase", "iterations": h[1] * 10_000, "ecc": h[2], "headerRepairs": f}
+        return {"version": h[0], "encryption": "passphrase", "kdf": "pbkdf2", "iterations": h[1] * 10_000, "ecc": h[2], "headerRepairs": f}
     except (RSError, GenomeCipherError):
         return {"error": "Header could not be read."}
 

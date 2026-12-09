@@ -21,7 +21,7 @@ GCCGCCACCATGGCGTGTGCTTGCTGTGCAGCTGCCAAGCAAACATTCTTGTGCAAGGAGGATGGCGAAC
 ## How it works
 
 ```
-text ─► frame + sign + pad ─► AES-256-GCM ─► envelope ─┬─► gene  (Reed-Solomon, keyed genetic code, exons/introns)
+text ─► compress ─► frame + sign + pad ─► AES-256-GCM ─► envelope ─┬─► gene  (Reed-Solomon, keyed genetic code, exons/introns)
                                                         ├─► glow  (synonymous codons of a real protein)
                                                         └─► pool  (fountain code, error-corrected fragments)
 ```
@@ -29,7 +29,8 @@ text ─► frame + sign + pad ─► AES-256-GCM ─► envelope ─┬─► g
 | Layer | What it does | The biology behind it |
 |---|---|---|
 | **AES-256-GCM** | Encrypts and authenticates everything | — this is the actual lock |
-| **PBKDF2 or X25519** | Passphrase stretching (600,000 rounds), or public-key encryption to up to 32 recipients | — |
+| **scrypt or X25519** | Memory-hard passphrase stretching (128 MB per guess), or public-key encryption to up to 32 recipients, with decoys that hide the exact count | — |
+| **Compression** | Shrinks compressible data before encryption (repetitive text gets up to ~25× shorter) | — |
 | **Ed25519 signatures** | Prove who sent a message. Keys have DNA fingerprints like `TCACAA-CAGAGG-TCCAAT-TGTTCT` | — |
 | **Reed-Solomon** | Repairs damaged bytes | DNA mismatch repair |
 | **Synonymous codons** | Random codon choice; silent mutations change nothing | The degenerate genetic code |
@@ -38,14 +39,15 @@ text ─► frame + sign + pad ─► AES-256-GCM ─► envelope ─┬─► g
 | **Read consensus** | Groups noisy copies of a fragment and votes, column by column | How sequencing pipelines call bases |
 | **Case watermark** | Optional public tag in upper/lower case | Methylation |
 
-The byte-level format is in [SPEC.md](SPEC.md).
+The byte-level format is in [SPEC.md](SPEC.md). Security notes and how to report a problem are in [SECURITY.md](SECURITY.md).
 
 ## Security, honestly
 
 All the security comes from **AES-256-GCM and your passphrase or private key**. The biology is camouflage and resilience, not secrecy.
 
-- **Use a long, random passphrase,** or use public keys. PBKDF2 slows guessing but can't save a weak passphrase.
-- **Anyone who knows the format can recognise a Genome Cipher gene,** and can see its mode, ECC level and recipient count. They can't read it or change it undetected.
+- **Use a long, random passphrase,** or use public keys. scrypt makes every guess slow and memory-hungry, but can't save a weak passphrase.
+- **Anyone who knows the format can recognise a Genome Cipher gene,** and can see its mode, key-stretching cost, ECC level and an upper bound on the recipient count. They can't read it or change it undetected.
+- **Compression can leak a little about content.** If an attacker could mix their own text into your message and watch the output size, use `--no-compress`.
 - **Glow mode can be told apart from a natural gene** by statistical analysis, because codons are chosen uniformly rather than with an organism's real codon bias.
 - **Gene and glow modes repair substitutions, not insertions or deletions.** Pool mode handles both.
 - **This project hasn't had an independent security audit.** For high-stakes secrets, use a well-reviewed tool such as [age](https://age-encryption.org).
@@ -78,11 +80,13 @@ genome-cipher mutate --count 10 -i note.dna | genome-cipher decode
 genome-cipher check -i note.dna                              # GC content, base runs, enzyme sites
 ```
 
+New in 2.1: `--scrypt-logn <n>`, `--kdf pbkdf2`, `--no-compress` and `--exact-recipients`.
+
 Give the passphrase with `--key-file <file>`, the `GENOME_CIPHER_KEY` environment variable, or `--key` (visible in shell history). Otherwise you're prompted. `decode` works out the mode by itself. Run `genome-cipher --help` for every option.
 
 ## Library (JavaScript)
 
-Works in Node 18.17+ and modern browsers. It uses only the Web Crypto API and has no runtime dependencies.
+Works in Node 20.12+ and modern browsers. Passphrase modes need Chrome 103+, Firefox 113+ or Safari 16.4+; public keys and signatures also need X25519/Ed25519 support (Chrome 137+, Firefox 129+, Safari 17+). It uses the Web Crypto API plus one small, audited dependency ([`@noble/hashes`](https://github.com/paulmillr/noble-hashes), for scrypt).
 
 ```js
 import * as gc from 'genome-cipher';
@@ -115,7 +119,7 @@ await gc.encode(fileBytes, 'pw', { mode: 'pool', filename: 'photo.jpg' });
 | `detectMode(text)`, `inspect(text)` | which mode, and public facts |
 | `mutate`, `checkSynthesis`, `readWatermark`, `toFasta`, `reverseComplement` | utilities |
 
-**Encode options:** `mode`, `recipients`, `signWith`, `ecc` (gene, default 16), `iterations` (default 600,000), `pad` (default 64), `watermark`, `format` (`'raw'` or `'fasta'` for gene; `'fasta'` or `'csv'` for pool), `filename`, `protein` (glow), `redundancy` (pool, default 0.5).
+**Encode options:** `mode`, `recipients`, `signWith`, `scryptLogN` (10–20, default 17 = 128 MB), `kdf` (`'pbkdf2'` with `iterations`, for compatibility), `compress` (default on), `hideRecipientCount` (default on), `ecc` (gene, default 16), `pad` (default 64), `watermark`, `format` (`'raw'` or `'fasta'` for gene; `'fasta'` or `'csv'` for pool), `filename`, `protein` (glow), `redundancy` (pool, default 0.5).
 
 **Errors** are `GenomeCipherError` with a `code`: `INPUT`, `FORMAT`, `KEY`, `CAPACITY`, `CORRUPT`, `AUTH_FAILED`, `NEEDS_PASSPHRASE` or `NEEDS_IDENTITY`.
 
@@ -141,17 +145,17 @@ gc.encode("meet 9pm", "pw", mode="glow")
 gc.encode(b"...", "pw", mode="pool")
 ```
 
-There is also a small command line: `python -m genome_cipher encode | decode | keygen | inspect`. The sequencing simulator and `mutate` are JavaScript-only.
+Options use Python names: `scrypt_log_n`, `kdf`, `compress`, `hide_recipient_count`. There is also a small command line: `python -m genome_cipher encode | decode | keygen | inspect`. The sequencing simulator and `mutate` are JavaScript-only.
 
 ## How well pool mode recovers data
 
-These results come from the built-in sequencing simulator, over 20 trials each with a 720-byte message:
+These results come from the built-in sequencing simulator. "Large" is a 720-byte incompressible message (35 chunks, 20 trials each); "small" is a short message that compresses to 5 chunks (40 trials each):
 
-| Conditions | Decoded |
-|---|---|
-| 5× coverage, 0.5% substitutions, 0.05% insertions/deletions, 2% fragments lost | 20 / 20 |
-| 3× coverage, 1% substitutions, 0.2% insertions, 0.2% deletions, 10% lost | 19 / 20 |
-| 8× coverage, 3% substitutions, 1% insertions, 1% deletions (nanopore-like) | 20 / 20 |
+| Conditions | Large pool | Small pool |
+|---|---|---|
+| 5× coverage, 0.5% substitutions, 0.05% insertions/deletions, 2% fragments lost | 20 / 20 | 40 / 40 |
+| 3× coverage, 1% substitutions, 0.2% insertions, 0.2% deletions, 10% lost | 20 / 20 | 40 / 40 |
+| 8× coverage, 3% substitutions, 1% insertions, 1% deletions (nanopore-like) | 20 / 20 | 40 / 40 |
 
 With no read errors, a pool decodes from a random 1.3× the minimum number of fragments: 0 failures in 300 trials. A 200 KB file encodes in about 2 seconds and decodes in about 8. These are simulations, not lab results.
 
@@ -159,10 +163,13 @@ With no read errors, a pool decodes from a random 1.3× the minimum number of fr
 
 ```bash
 npm install
-npm test             # 38 JavaScript tests
+npm test             # 60 JavaScript tests, including fuzzing and the published test vectors
 npm run test:cross   # JavaScript ↔ Python compatibility (needs Python 3.9+ and `pip install cryptography pytest`)
 npm run build        # bundles the library into docs/index.html
+node scripts/make-vectors.js   # regenerate test/vectors/current.json (legacy.json must never change)
 ```
+
+**Test vectors.** `test/vectors/legacy.json` and `current.json` hold sequences with their keys and expected plaintext. Any implementation of [SPEC.md](SPEC.md) should decode all of them; the JavaScript and Python test suites both check this.
 
 To publish the demo, go to **Settings → Pages → Deploy from a branch → `main` / `docs`**.
 
@@ -178,7 +185,7 @@ src/code.js       genetic code  src/rs.js        Reed-Solomon
 src/crypto.js     Web Crypto wrappers
 src/sequence.js   FASTA/FASTQ, watermark, checks
 python/           Python port and its tests
-test/             JavaScript tests, v1 fixtures, cross-language tests
+test/             JavaScript tests, fuzz tests, test vectors, cross-language tests
 bin/              command line
 demo/ → docs/     demo page source → built page
 ```

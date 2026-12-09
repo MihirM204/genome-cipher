@@ -6,20 +6,22 @@ import { degreeCdf, neighbors } from '../../src/fountain.js';
 
 const out = new URL('./out/', import.meta.url);
 mkdirSync(out, { recursive: true });
-const F = { iterations: 10_000 };
+const F = { scryptLogN: 10 };
 const alice = await gc.generateIdentity();
 const bob = await gc.generateIdentity();
 const MSG = 'Cross-language check 🌻 ' + 'x'.repeat(200);
 
 const cases = [];
+cases.push({ name: 'gene recipients x3 (decoys)', key: bob.secret, text: MSG, seq: await gc.encode(MSG, null, { recipients: [alice.publicKey, bob.publicKey, (await gc.generateIdentity()).publicKey] }) });
+cases.push({ name: 'gene compressed', key: 'pw', text: 'abc '.repeat(500), seq: await gc.encode('abc '.repeat(500), 'pw', F) });
 cases.push({ name: 'gene passphrase', key: 'pw', text: MSG, seq: await gc.encode(MSG, 'pw', { ...F, watermark: 'js' }) });
 cases.push({ name: 'gene recipients + signature', key: bob.secret, signer: alice.publicKey, text: MSG, seq: await gc.encode(MSG, null, { recipients: [alice.publicKey, bob.publicKey], signWith: alice.secret }) });
 cases.push({ name: 'gene mutated', key: 'pw', text: MSG, seq: gc.mutate(await gc.encode(MSG, 'pw', F), { count: 6 }).sequence });
-cases.push({ name: 'glow', key: 'pw', iterations: 10_000, text: 'hidden in EGFP', seq: await gc.encode('hidden in EGFP', 'pw', { mode: 'glow', ...F }) });
+cases.push({ name: 'glow', key: 'pw', scryptLogN: 10, text: 'hidden in EGFP', seq: await gc.encode('hidden in EGFP', 'pw', { mode: 'glow', ...F }) });
 const pool = await gc.encodePool(MSG.repeat(3), { passphrase: 'pw', ...F, signWith: alice.secret });
 cases.push({ name: 'pool clean', key: 'pw', signer: alice.publicKey, text: MSG.repeat(3), seq: pool.fasta });
 cases.push({ name: 'pool noisy reads', key: 'pw', text: MSG.repeat(3), seq: gc.simulateSequencing(pool.oligos, { coverage: 8, substitution: 0.02, insertion: 0.005, deletion: 0.005, seed: 3 }).fastq });
-for (const f of JSON.parse(readFileSync(new URL('../fixtures/v1.json', import.meta.url)))) cases.push({ name: 'v1 fixture', key: f.key, text: f.text, seq: f.seq });
+for (const v of JSON.parse(readFileSync(new URL('../vectors/legacy.json', import.meta.url))).vectors) cases.push({ name: 'legacy: ' + v.name, key: v.key, iterations: v.iterations, text: v.text, seq: v.sequence });
 
 const cdf = {};
 for (let K = 1; K <= 1500; K++) cdf[K] = createHash('sha256').update(degreeCdf(K).join(',')).digest('hex');

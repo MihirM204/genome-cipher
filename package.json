@@ -1,6 +1,6 @@
 {
   "name": "genome-cipher",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Encryption that lives in DNA: secret genes, messages hidden in real proteins, and fountain-coded DNA storage pools. AES-256-GCM, X25519, Ed25519.",
   "type": "module",
   "main": "./src/index.js",
@@ -15,15 +15,17 @@
     "bin",
     "README.md",
     "SPEC.md",
-    "LICENSE"
+    "LICENSE",
+    "SECURITY.md"
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
     "build": "node scripts/build-demo.js",
-    "test:cross": "node test/cross/js_make.mjs && cd python && python3 -m pytest tests -q && cd .. && node test/cross/js_verify.mjs"
+    "test:cross": "node test/cross/js_make.mjs && cd python && python3 -m pytest tests -q && cd .. && node test/cross/js_verify.mjs",
+    "vectors": "node scripts/make-vectors.js"
   },
   "engines": {
-    "node": ">=18.17"
+    "node": ">=20.12"
   },
   "keywords": [
     "encryption",
@@ -40,5 +42,8 @@
   "license": "MIT",
   "devDependencies": {
     "esbuild": "^0.24.0"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0"
   }
 }

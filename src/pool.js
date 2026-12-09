@@ -3,7 +3,7 @@
 //
 // oligo = forward primer (20) | payload (144) | reverse-complement of reverse primer (20)
 // payload = 36 bytes at 2 bits per base, XOR-whitened:
-//   seed (4) | K xor low16(seed) (2) | droplet (24) | Reed-Solomon parity (6)
+//   seed (4) | K xor low16(seed) (2) | droplet xor mask(seed) (24) | Reed-Solomon parity (6)
 // stream = u32 envelope length || envelope, split into 24-byte chunks.
 
 import { rsEncode, rsDecode } from './rs.js';
@@ -34,10 +34,18 @@ export const POOL_DEFAULTS = Object.freeze({
   iterations: 600_000,
 });
 
-const WHITEN = (() => {
-  const next = prng(0x67637031); // "gcp1"
+const whitening = (seed) => {
+  const next = prng(seed);
   return Uint8Array.from({ length: POOL.payloadBytes }, () => next() & 255);
-})();
+};
+const WHITEN = whitening(0x67637032); // "gcp2"
+const WHITEN_LEGACY = whitening(0x67637031); // "gcp1": pools made before droplet masking
+
+/** Per-seed mask, so identical droplet data never looks alike in DNA. */
+function dropletMask(seed) {
+  const next = prng((seed ^ 0x6d61736b) >>> 0); // "mask"
+  return Uint8Array.from({ length: POOL.chunk }, () => next() & 255);
+}
 
 function bytesToBases(b) {
   let s = '';
@@ -82,7 +90,7 @@ export async function encodePool(input, o = {}) {
   if (K > 65535) throw new GenomeCipherError('INPUT', 'Input is too large for one pool (about 1.5 MB maximum).');
   const chunks = intermediate(Array.from({ length: K }, (_, i) => stream.subarray(i * POOL.chunk, (i + 1) * POOL.chunk)));
 
-  const want = Math.ceil(K * (1 + opts.redundancy)) + 2;
+  const want = Math.ceil(K * (1 + opts.redundancy)) + 8; // +8: small pools need a fixed margin
   const oligos = [];
   const used = new Set();
   let tried = 0;
@@ -95,7 +103,10 @@ export async function encodePool(input, o = {}) {
     const dv = new DataView(msg.buffer);
     dv.setUint32(0, s);
     dv.setUint16(4, K ^ (s & 0xffff)); // masked so these bases vary too
-    msg.set(makeDroplet(chunks, s), 6);
+    const drop = makeDroplet(chunks, s);
+    const mask = dropletMask(s);
+    for (let i = 0; i < drop.length; i++) drop[i] ^= mask[i];
+    msg.set(drop, 6);
     const payload = rsEncode(msg, POOL.parity);
     for (let i = 0; i < payload.length; i++) payload[i] ^= WHITEN[i];
     const oligo = POOL.forwardPrimer + bytesToBases(payload) + reverseComplement(POOL.reversePrimer);
@@ -133,17 +144,26 @@ function hamming(a, b) {
 }
 
 function decodePayload(seg) {
-  const b = basesToBytes(seg);
-  if (!b) return null;
-  for (let i = 0; i < b.length; i++) b[i] ^= WHITEN[i];
-  try {
-    const r = rsDecode(b, POOL.parity);
+  const raw = basesToBytes(seg);
+  if (!raw) return null;
+  for (const [whiten, masked] of [[WHITEN, true], [WHITEN_LEGACY, false]]) {
+    const b = Uint8Array.from(raw, (v, i) => v ^ whiten[i]);
+    let r;
+    try {
+      r = rsDecode(b, POOL.parity);
+    } catch {
+      continue;
+    }
     const dv = new DataView(r.data.buffer);
     const seed = dv.getUint32(0);
-    return { seed, K: dv.getUint16(4) ^ (seed & 0xffff), data: r.data.slice(6), corrected: r.corrected };
-  } catch {
-    return null;
+    const data = r.data.slice(6);
+    if (masked) {
+      const mask = dropletMask(seed);
+      for (let i = 0; i < data.length; i++) data[i] ^= mask[i];
+    }
+    return { seed, K: dv.getUint16(4) ^ (seed & 0xffff), data, corrected: r.corrected };
   }
+  return null;
 }
 
 /**

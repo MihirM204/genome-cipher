@@ -4,9 +4,9 @@
 //
 // header (public, also the AES-GCM associated data):
 //   0      version = 2
-//   1      mode: 1 = passphrase, 2 = recipients
-//   2      PBKDF2 iterations / 10,000 (passphrase mode), else 0
-//   3      recipient count n (recipients mode), else 0
+//   1      mode: 1 = passphrase (PBKDF2), 2 = recipients, 3 = passphrase (scrypt)
+//   2      mode 1: PBKDF2 iterations / 10,000; mode 3: scrypt log2(N); else 0
+//   3      mode 2: stanza count n (real recipients plus decoys), else 0
 //   4..19  salt (16)
 //   20..31 nonce (12)
 //   32..   n × stanza (80): ephemeral X25519 public key (32) || wrapped file key (48)
@@ -14,6 +14,9 @@
 import {
   randomBytes,
   pbkdf2,
+  scrypt,
+  deflate,
+  inflate,
   hkdf,
   splitKeys,
   importAes,
@@ -30,13 +33,18 @@ import { parseIdentity, parsePublicKey, formatPublicKey, fingerprint } from './k
 import { GenomeCipherError, AUTH_MESSAGE } from './errors.js';
 
 export const ENVELOPE_VERSION = 2;
-export const MODE = { PASSPHRASE: 1, RECIPIENTS: 2 };
+export const MODE = { PASSPHRASE: 1, RECIPIENTS: 2, SCRYPT: 3 };
 export const KIND = { BYTES: 0, TEXT: 1, FILE: 2 };
 const FIXED = 32;
 const STANZA = 80;
 const MAX_RECIPIENTS = 32;
 const SIG_BLOCK = 128; // xPub 32 || edPub 32 || signature 64
 const FLAG_SIGNED = 1;
+const FLAG_DEFLATE = 2;
+export const SCRYPT_DEFAULT = 17; // 128 MB
+const SCRYPT_MIN = 10;
+const SCRYPT_MAX = 20; // 1 GB: readers refuse more, so a header cannot exhaust memory
+export const MAX_INFLATE = 256 * 1024 * 1024;
 const ZERO_NONCE = new Uint8Array(12);
 
 export const headerLength = (n) => FIXED + STANZA * n;
@@ -71,15 +79,18 @@ export function parseHeader(bytes) {
   const version = bytes[0];
   if (version !== ENVELOPE_VERSION) throw new GenomeCipherError('FORMAT', `Unsupported format version ${version}.`);
   const mode = bytes[1];
-  if (mode !== MODE.PASSPHRASE && mode !== MODE.RECIPIENTS) throw new GenomeCipherError('FORMAT', 'Unknown encryption mode.');
+  if (mode !== MODE.PASSPHRASE && mode !== MODE.RECIPIENTS && mode !== MODE.SCRYPT) throw new GenomeCipherError('FORMAT', 'Unknown encryption mode.');
+  if (mode === MODE.SCRYPT && (bytes[2] < SCRYPT_MIN || bytes[2] > SCRYPT_MAX)) throw new GenomeCipherError('FORMAT', 'Header has an unsupported scrypt cost.');
   const n = mode === MODE.RECIPIENTS ? bytes[3] : 0;
   if (n > MAX_RECIPIENTS || (mode === MODE.RECIPIENTS && n === 0)) throw new GenomeCipherError('FORMAT', 'Invalid recipient count.');
   const len = headerLength(n);
   if (bytes.length < len) throw new GenomeCipherError('FORMAT', 'Envelope header is truncated.');
   return {
     version,
-    mode: mode === MODE.PASSPHRASE ? 'passphrase' : 'recipients',
-    iterations: bytes[2] * 10_000,
+    mode: mode === MODE.RECIPIENTS ? 'recipients' : 'passphrase',
+    kdf: mode === MODE.SCRYPT ? 'scrypt' : mode === MODE.PASSPHRASE ? 'pbkdf2' : null,
+    iterations: mode === MODE.PASSPHRASE ? bytes[2] * 10_000 : undefined,
+    scryptLogN: mode === MODE.SCRYPT ? bytes[2] : undefined,
     recipients: n,
     salt: bytes.slice(4, 20),
     nonce: bytes.slice(20, 32),
@@ -88,7 +99,7 @@ export function parseHeader(bytes) {
   };
 }
 
-function buildFrame(kind, data, filename, pad, sigLen) {
+function buildFrame(kind, data, filename, pad, sigLen, compressed) {
   const name = utf8(filename || '');
   if (name.length > 255) throw new GenomeCipherError('INPUT', 'File name is longer than 255 bytes.');
   const body = 7 + name.length + data.length;
@@ -96,7 +107,7 @@ function buildFrame(kind, data, filename, pad, sigLen) {
   const total = pad > 1 ? Math.ceil(len / pad) * pad : len;
   const buf = randomBytes(total);
   buf[0] = kind;
-  buf[1] = sigLen ? FLAG_SIGNED : 0;
+  buf[1] = (sigLen ? FLAG_SIGNED : 0) | (compressed ? FLAG_DEFLATE : 0);
   new DataView(buf.buffer).setUint32(2, data.length);
   buf[6] = name.length;
   buf.set(name, 7);
@@ -123,30 +134,60 @@ export async function seal(payload, o) {
     if (o.recipients.length > MAX_RECIPIENTS) throw new GenomeCipherError('INPUT', `At most ${MAX_RECIPIENTS} recipients.`);
     const recips = [];
     for (const r of o.recipients) recips.push(await parsePublicKey(r));
+    let total = recips.length;
+    if (o.hideRecipientCount !== false) {
+      total = 1;
+      while (total < recips.length) total *= 2;
+    }
     const fixed = new Uint8Array(FIXED);
-    fixed.set([ENVELOPE_VERSION, MODE.RECIPIENTS, 0, recips.length]);
+    fixed.set([ENVELOPE_VERSION, MODE.RECIPIENTS, 0, total]);
     fixed.set(salt, 4);
     fixed.set(nonce, 20);
     const fileKey = randomBytes(32);
     const stanzas = [];
     for (const r of recips) stanzas.push(await wrapFor(fileKey, r, fixed));
+    // Decoys: random stanzas, indistinguishable from real ones, so the
+    // header shows only an upper bound on the number of recipients.
+    while (stanzas.length < total) stanzas.push(randomBytes(STANZA));
+    for (let i = stanzas.length - 1; i > 0; i--) {
+      const j = randomBytes(1)[0] % (i + 1);
+      [stanzas[i], stanzas[j]] = [stanzas[j], stanzas[i]];
+    }
     header = concat(fixed, ...stanzas);
     bits = await hkdf(fileKey, salt, 'genome-cipher/v2/keys', 512);
   } else {
     if (typeof o.passphrase !== 'string' || !o.passphrase) {
       throw new GenomeCipherError('INPUT', 'A passphrase or at least one recipient is required.');
     }
-    const units = Math.min(255, Math.max(1, Math.round((o.iterations ?? 600_000) / 10_000)));
     header = new Uint8Array(FIXED);
-    header.set([ENVELOPE_VERSION, MODE.PASSPHRASE, units, 0]);
     header.set(salt, 4);
     header.set(nonce, 20);
-    bits = await pbkdf2(o.passphrase, salt, units * 10_000, 512);
+    if (o.kdf === 'pbkdf2') {
+      const units = Math.min(255, Math.max(1, Math.round((o.iterations ?? 600_000) / 10_000)));
+      header.set([ENVELOPE_VERSION, MODE.PASSPHRASE, units, 0]);
+      bits = await pbkdf2(o.passphrase, salt, units * 10_000, 512);
+    } else {
+      const logN = o.scryptLogN ?? SCRYPT_DEFAULT;
+      if (!Number.isInteger(logN) || logN < SCRYPT_MIN || logN > SCRYPT_MAX) {
+        throw new GenomeCipherError('INPUT', `scryptLogN must be an integer from ${SCRYPT_MIN} to ${SCRYPT_MAX}.`);
+      }
+      header.set([ENVELOPE_VERSION, MODE.SCRYPT, logN, 0]);
+      bits = await scrypt(o.passphrase, salt, logN, 64);
+    }
   }
   const { aesKey, structKey } = await splitKeys(bits);
 
   const signer = o.signWith ? (typeof o.signWith === 'string' ? parseIdentity(o.signWith) : o.signWith) : null;
-  const { buf, body } = buildFrame(payload.kind, payload.data, payload.filename, o.pad ?? 64, signer ? SIG_BLOCK : 0);
+  let data = payload.data;
+  let compressed = false;
+  if (o.compress !== false && data.length >= 64) {
+    const z = await deflate(data);
+    if (z.length < data.length) {
+      data = z;
+      compressed = true;
+    }
+  }
+  const { buf, body } = buildFrame(payload.kind, data, payload.filename, o.pad ?? 64, signer ? SIG_BLOCK : 0, compressed);
   if (signer) {
     const sig = await ed25519Sign(signer.edPrivate, sigMessage(header, buf.subarray(0, body)));
     buf.set(concat(signer.xPublic, signer.edPublic, sig), body);
@@ -164,6 +205,7 @@ export async function unlock(h, creds) {
     if (typeof creds.passphrase !== 'string' || !creds.passphrase) {
       throw new GenomeCipherError('NEEDS_PASSPHRASE', 'This sequence is locked with a passphrase.');
     }
+    if (h.kdf === 'scrypt') return splitKeys(await scrypt(creds.passphrase, h.salt, h.scryptLogN, 64));
     if (h.iterations < 10_000) throw new GenomeCipherError('FORMAT', 'Header has an invalid iteration count.');
     return splitKeys(await pbkdf2(creds.passphrase, h.salt, h.iterations, 512));
   }
@@ -175,11 +217,12 @@ export async function unlock(h, creds) {
     const fileKey = await unwrapWith(stanza, id, fixed);
     if (fileKey) return splitKeys(await hkdf(fileKey, h.salt, 'genome-cipher/v2/keys', 512));
   }
-  throw new GenomeCipherError('AUTH_FAILED', 'This sequence was not encrypted to your key.');
+  throw new GenomeCipherError('AUTH_FAILED', 'This sequence was not encrypted to your key, or it was changed beyond repair.');
 }
 
 /** Decrypt, unframe and verify the signature, if any. */
 export async function openPayload(h, aesKey, ciphertext) {
+  if (ciphertext.length < 16) throw new GenomeCipherError('AUTH_FAILED', AUTH_MESSAGE);
   let buf;
   try {
     buf = await aesDecrypt(aesKey, h.nonce, h.bytes, ciphertext);
@@ -200,6 +243,13 @@ export async function openPayload(h, aesKey, ciphertext) {
     filename: nameLen ? new TextDecoder().decode(buf.subarray(7, 7 + nameLen)) : undefined,
     signature: null,
   };
+  if (flags & FLAG_DEFLATE) {
+    try {
+      result.bytes = await inflate(result.bytes, MAX_INFLATE);
+    } catch {
+      throw new GenomeCipherError('CORRUPT', 'Compressed payload could not be expanded (corrupt or over the 256 MB limit).');
+    }
+  }
   if (signed) {
     const blk = buf.subarray(body, body + SIG_BLOCK);
     const xPub = blk.slice(0, 32);

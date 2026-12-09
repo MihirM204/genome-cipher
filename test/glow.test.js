@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as gc from '../src/index.js';
 
-const FAST = { iterations: 10_000 };
+const FAST = { scryptLogN: 10 };
 
 test('EGFP capacity is 29 message bytes', () => {
   const c = gc.glowCapacity('EGFP');
@@ -24,6 +24,11 @@ test('works with any protein and is detected automatically', async () => {
   assert.equal(gc.translate(r.sequence), insulin);
   assert.equal(gc.detectMode(r.sequence), 'glow');
   assert.equal(await gc.decode(r.sequence, { passphrase: 'pw', ...FAST }), 'hi');
+});
+
+test('still reveals glow messages made with PBKDF2', async () => {
+  const old = await gc.hideInGene('legacy', 'pw', { kdf: 'pbkdf2', iterations: 10_000 });
+  assert.equal((await gc.revealFromGene(old.sequence, 'pw', { scryptLogN: 10, iterations: 10_000 })).text, 'legacy');
 });
 
 test('the same message encodes differently every time', async () => {

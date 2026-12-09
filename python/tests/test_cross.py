@@ -27,13 +27,14 @@ def test_degree_tables_match_javascript_exactly():
         assert neighbors(n["seed"], n["K"]) == n["n"]
 
 
-@pytest.mark.parametrize("i", range(8))
+@pytest.mark.parametrize("i", range(14))
 def test_python_decodes_javascript(i):
     cases = load()["cases"]
     if i >= len(cases):
         pytest.skip()
     c = cases[i]
-    d = gc.decode_detailed(c["seq"], c["key"], **({"iterations": c["iterations"]} if c.get("iterations") else {}))
+    kw = {k: v for k, v in {"iterations": c.get("iterations"), "scrypt_log_n": c.get("scryptLogN")}.items() if v}
+    d = gc.decode_detailed(c["seq"], c["key"], **kw)
     assert d["text"] == c["text"], c["name"]
     if c.get("signer"):
         assert d["signature"]["valid"] and d["signature"]["publicKey"] == c["signer"]
@@ -44,11 +45,11 @@ def test_write_cases_for_javascript():
     msg = "Written by Python 🐍 " + "y" * 150
     cases = [
         {"name": "gene passphrase", "key": "pw", "text": msg, "watermark": "py",
-         "seq": gc.encode(msg, "pw", iterations=10_000, watermark="py")},
+         "seq": gc.encode(msg, "pw", scrypt_log_n=10, watermark="py")},
         {"name": "gene recipients + signature", "key": bob["secret"], "signer": alice["publicKey"], "text": msg,
          "seq": gc.encode(msg, None, recipients=[bob["publicKey"]], sign_with=alice["secret"])},
-        {"name": "glow", "key": "pw", "iterations": 10_000, "text": "python glow",
-         "seq": gc.encode("python glow", "pw", mode="glow", iterations=10_000)},
+        {"name": "glow", "key": "pw", "scryptLogN": 10, "text": "python glow",
+         "seq": gc.encode("python glow", "pw", mode="glow", scrypt_log_n=10)},
         {"name": "pool", "key": bob["secret"], "text": msg * 2,
          "seq": gc.encode(msg * 2, None, mode="pool", recipients=[bob["publicKey"]])},
     ]

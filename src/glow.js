@@ -2,7 +2,8 @@
 // synonymous-codon choices of a real protein's coding sequence. The DNA
 // still encodes exactly the same protein, amino acid for amino acid.
 //
-// Bytes hidden:  salt (8) || AES-256-GCM(frame, nonce = 0, 64-bit tag)
+// Bytes hidden:  salt (8) || AES-256-GCM(frame, nonce = 0, 64-bit tag),
+//                key = scrypt(passphrase, salt, N = 2^17, r = 8, p = 1)
 // frame:         length (1) || message || random padding
 //
 // The bytes become one big integer X. With radix k_i = number of synonymous
@@ -12,12 +13,13 @@
 // 256^L is added first so the top digits are uniform too.
 
 import { AA_TO_CODONS, CODON_TO_AA } from './code.js';
-import { randomBytes, pbkdf2, importAes, aesEncrypt, aesDecrypt } from './crypto.js';
+import { randomBytes, pbkdf2, scrypt, importAes, aesEncrypt, aesDecrypt } from './crypto.js';
 import { PROTEINS } from './proteins.js';
 import { cleanSequence, gcContent } from './sequence.js';
 import { GenomeCipherError, AUTH_MESSAGE } from './errors.js';
 
-export const GLOW_ITERATIONS = 600_000;
+export const GLOW_ITERATIONS = 600_000; // PBKDF2, for messages made before scrypt
+export const GLOW_SCRYPT_LOGN = 17;
 const SALT = 8;
 const TAG = 8;
 const OVERHEAD = SALT + TAG + 1;
@@ -83,15 +85,20 @@ function randomBigBelow(bound) {
   return bytesToBig(randomBytes(bytes)) % bound;
 }
 
-async function keyFor(passphrase, salt, iterations) {
-  return importAes(await pbkdf2(passphrase, salt, iterations, 256));
+async function keyFor(passphrase, salt, k) {
+  if (k.kdf === 'pbkdf2') return importAes(await pbkdf2(passphrase, salt, k.iterations, 256));
+  return importAes(await scrypt(passphrase, salt, k.scryptLogN, 32));
 }
 
 /**
  * Hide a message in a protein's coding sequence.
  * @returns {Promise<{sequence:string, protein:string, stats:object}>}
  */
-export async function hideInGene(message, passphrase, { protein = 'EGFP', iterations = GLOW_ITERATIONS, stopCodon = 'TAA' } = {}) {
+export async function hideInGene(
+  message,
+  passphrase,
+  { protein = 'EGFP', kdf = 'scrypt', scryptLogN = GLOW_SCRYPT_LOGN, iterations = GLOW_ITERATIONS, stopCodon = 'TAA' } = {}
+) {
   if (typeof passphrase !== 'string' || !passphrase) throw new GenomeCipherError('INPUT', 'A non-empty passphrase is required.');
   const p = resolveProtein(protein);
   const radix = radices(p.sequence);
@@ -105,7 +112,7 @@ export async function hideInGene(message, passphrase, { protein = 'EGFP', iterat
   frame[0] = data.length;
   frame.set(data, 1);
   const salt = randomBytes(SALT);
-  const ct = await aesEncrypt(await keyFor(passphrase, salt, iterations), ZERO_NONCE, null, frame, 64);
+  const ct = await aesEncrypt(await keyFor(passphrase, salt, { kdf, scryptLogN, iterations }), ZERO_NONCE, null, frame, 64);
   const hidden = new Uint8Array(L);
   hidden.set(salt);
   hidden.set(ct, SALT);
@@ -147,8 +154,12 @@ export function translate(dna) {
   return protein;
 }
 
-/** Recover a message hidden with hideInGene. Works for any carrier protein. */
-export async function revealFromGene(sequence, passphrase, { iterations = GLOW_ITERATIONS } = {}) {
+/**
+ * Recover a message hidden with hideInGene. Works for any carrier protein.
+ * Glow mode stores no header, so unless `kdf` is given this tries scrypt
+ * first and then PBKDF2 (for messages made before the scrypt upgrade).
+ */
+export async function revealFromGene(sequence, passphrase, { kdf, scryptLogN = GLOW_SCRYPT_LOGN, iterations = GLOW_ITERATIONS } = {}) {
   if (typeof passphrase !== 'string' || !passphrase) throw new GenomeCipherError('NEEDS_PASSPHRASE', 'This sequence is locked with a passphrase.');
   const s = cleanSequence(sequence).toUpperCase();
   const codons = [];
@@ -168,12 +179,17 @@ export async function revealFromGene(sequence, passphrase, { iterations = GLOW_I
     x = x * BigInt(syn.length) + BigInt(syn.indexOf(codons[i]));
   }
   const hidden = bigToBytes(x % 256n ** BigInt(L), L);
-  let frame;
-  try {
-    frame = await aesDecrypt(await keyFor(passphrase, hidden.slice(0, SALT), iterations), ZERO_NONCE, null, hidden.slice(SALT), 64);
-  } catch {
-    throw new GenomeCipherError('AUTH_FAILED', AUTH_MESSAGE);
+  const attempts = kdf ? [kdf] : ['scrypt', 'pbkdf2'];
+  let frame = null;
+  for (const k of attempts) {
+    try {
+      frame = await aesDecrypt(await keyFor(passphrase, hidden.slice(0, SALT), { kdf: k, scryptLogN, iterations }), ZERO_NONCE, null, hidden.slice(SALT), 64);
+      break;
+    } catch {
+      /* try the next key-stretching method */
+    }
   }
+  if (!frame) throw new GenomeCipherError('AUTH_FAILED', AUTH_MESSAGE);
   if (frame[0] + 1 > frame.length) throw new GenomeCipherError('CORRUPT', 'Hidden payload is malformed.');
   const bytes = frame.slice(1, 1 + frame[0]);
   return { mode: 'glow', kind: 'text', bytes, text: new TextDecoder().decode(bytes), protein, signature: null };

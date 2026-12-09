@@ -4,8 +4,13 @@ import * as gc from '../src/index.js';
 import { prng, neighbors, makeDroplet, solve, degreeCdf, intermediate } from '../src/fountain.js';
 import { parseRead } from '../src/pool.js';
 
-const FAST = { iterations: 10_000 };
-const MSG = 'DNA storage test. '.repeat(40);
+const FAST = { scryptLogN: 10 };
+// Incompressible, so pools stay multi-chunk even with compression on.
+let seed = 99;
+const MSG = Array.from({ length: 720 }, () => {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+  return String.fromCharCode(33 + (seed % 90));
+}).join('');
 
 test('PRNG matches its reference values (shared with the Python port)', () => {
   const next = prng(42);
@@ -26,6 +31,21 @@ test('fountain recovers data from any sufficient subset of droplets', () => {
   assert.equal(solved, K);
   out.forEach((c, i) => assert.deepEqual(c, chunks[i]));
   assert.ok(neighbors(123, K).every((i) => i >= 0 && i < K));
+});
+
+test('the solver never reports a chunk it could not determine (small pools)', () => {
+  for (const K of [1, 2, 3, 5, 8]) {
+    for (let t = 0; t < 100; t++) {
+      const chunks = Array.from({ length: K }, () => crypto.getRandomValues(new Uint8Array(24)));
+      const inter = intermediate(chunks);
+      const drops = Array.from({ length: K + 3 }, () => {
+        const s = crypto.getRandomValues(new Uint32Array(1))[0];
+        return { seed: s, data: makeDroplet(inter, s) };
+      });
+      const { chunks: out } = solve(drops, K, 24);
+      out.forEach((c, i) => c && assert.deepEqual(c, chunks[i]));
+    }
+  }
 });
 
 test('oligos meet synthesis constraints', async () => {
