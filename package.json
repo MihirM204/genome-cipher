@@ -1,0 +1,41 @@
+{
+  "name": "genome-cipher",
+  "version": "1.0.0",
+  "description": "Authenticated encryption that writes your data as a realistic protein-coding gene: AES-256-GCM, Reed-Solomon repair, synonymous codons, keyed exon/intron layout.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "genome-cipher": "./bin/genome-cipher.js"
+  },
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "SPEC.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build-demo.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": [
+    "encryption",
+    "dna",
+    "steganography",
+    "biomimicry",
+    "aes-gcm",
+    "reed-solomon",
+    "fasta"
+  ],
+  "author": "Mihir Mahale",
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Genome Cipher</title>
+<meta name="description" content="Encrypt a message into a realistic synthetic gene. AES-256-GCM, Reed-Solomon repair, synonymous codons and a keyed exon/intron layout, all in your browser.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Source+Sans+3:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #e9efec;
+    --surface: #f7faf8;
+    --sunken: #dfe7e3;
+    --ink: #11201b;
+    --ink-2: #4a5c55;
+    --line: #c5d2cc;
+    --base-a: #16894a;
+    --base-c: #2652c6;
+    --base-g: #1b1b1b;
+    --base-t: #cc3326;
+    --exon: #11201b;
+    --intron: #8c9a94;
+    --header: #2652c6;
+    --flank: #b0661a;
+    --focus: #2652c6;
+    --ok: #16894a;
+    --bad: #cc3326;
+    --display: 'Bricolage Grotesque', system-ui, sans-serif;
+    --body: 'Source Sans 3', system-ui, sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1614; --surface: #16201d; --sunken: #0b110f; --ink: #e3ece8; --ink-2: #9db0a8;
+      --line: #2a3833; --base-a: #4cc77e; --base-c: #6f95ff; --base-g: #e3ece8; --base-t: #ff6f61;
+      --exon: #e3ece8; --intron: #5f716a; --header: #6f95ff; --flank: #e39a4c; --focus: #6f95ff;
+      --ok: #4cc77e; --bad: #ff6f61; color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1614; --surface: #16201d; --sunken: #0b110f; --ink: #e3ece8; --ink-2: #9db0a8;
+    --line: #2a3833; --base-a: #4cc77e; --base-c: #6f95ff; --base-g: #e3ece8; --base-t: #ff6f61;
+    --exon: #e3ece8; --intron: #5f716a; --header: #6f95ff; --flank: #e39a4c; --focus: #6f95ff;
+    --ok: #4cc77e; --bad: #ff6f61; color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.55 var(--body); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px 72px; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  a { color: var(--base-c); }
+
+  /* ---------- hero: the chromatogram is the thesis ---------- */
+  .hero { padding: 40px 0 8px; }
+  .hero h1 { font: 700 clamp(40px, 7vw, 76px)/0.95 var(--display); letter-spacing: -0.02em; margin: 0; }
+  .hero h1 .seq { font-family: var(--mono); font-weight: 600; font-size: 0.42em; letter-spacing: 0.05em; display: block; margin-top: 10px; color: var(--ink-2); }
+  .hero p { max-width: 640px; color: var(--ink-2); margin: 16px 0 0; font-size: 18px; }
+  .trace-card { margin: 28px 0 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px 10px; }
+  .trace-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font: 12px var(--mono); color: var(--ink-2); }
+  #trace { display: block; width: 100%; height: 130px; margin-top: 6px; }
+  #trace path { fill: none; stroke-width: 1.6; }
+  #trace .calls text { font: 600 11px var(--mono); text-anchor: middle; }
+  .draw path { stroke-dasharray: 1; stroke-dashoffset: 1; animation: draw 1.6s ease-out forwards; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @media (prefers-reduced-motion: reduce) { .draw path { animation: none; stroke-dashoffset: 0; } }
+  .A { color: var(--base-a); } .C { color: var(--base-c); } .G { color: var(--base-g); } .T { color: var(--base-t); }
+
+  /* ---------- bench ---------- */
+  .bench { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 20px; margin-top: 28px; }
+  @media (max-width: 860px) { .bench { grid-template-columns: 1fr; } }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
+  .panel h2 { font: 700 22px/1.2 var(--display); margin: 0 0 4px; }
+  .panel .lede { color: var(--ink-2); margin: 0 0 16px; font-size: 15px; }
+  .tabs { display: inline-flex; background: var(--sunken); border-radius: 8px; padding: 3px; margin-bottom: 16px; }
+  .tabs button { border: 0; background: transparent; color: var(--ink-2); font: 600 15px var(--body); padding: 7px 16px; border-radius: 6px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
+  label, .label { display: block; font-weight: 600; font-size: 14px; margin: 14px 0 6px; }
+  .hint { font-weight: 400; color: var(--ink-2); font-size: 13px; }
+  textarea, input[type="text"], input[type="password"], input[type="number"], select {
+    width: 100%; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
+    font: 15px/1.45 var(--body); padding: 10px 12px;
+  }
+  textarea { min-height: 110px; resize: vertical; }
+  textarea.mono { font: 13px/1.5 var(--mono); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > input { flex: 1; min-width: 0; }
+  .strength { font: 12px var(--mono); color: var(--ink-2); margin-top: 6px; }
+  .strength b { font-weight: 600; }
+  .drop { border: 1.5px dashed var(--line); border-radius: 8px; padding: 12px; text-align: center; color: var(--ink-2); font-size: 14px; cursor: pointer; }
+  .drop.has { border-style: solid; color: var(--ink); }
+  .drop input { display: none; }
+  details { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+  summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+  .check { display: flex; gap: 8px; align-items: center; font-weight: 400; margin-top: 14px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+  button.btn { font: 600 15px var(--body); border-radius: 8px; padding: 10px 18px; cursor: pointer; border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+  button.btn.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  button.btn:disabled { opacity: 0.5; cursor: default; }
+  .ghost { background: none; border: 0; color: var(--base-c); font: 600 14px var(--body); cursor: pointer; padding: 4px 2px; }
+  .status { min-height: 22px; font-size: 14px; margin-top: 12px; }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+
+  /* ---------- readout ---------- */
+  .readout-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg-toggle { display: inline-flex; gap: 2px; background: var(--sunken); border-radius: 6px; padding: 2px; }
+  .seg-toggle button { border: 0; background: none; color: var(--ink-2); font: 600 13px var(--body); padding: 4px 10px; border-radius: 4px; cursor: pointer; }
+  .seg-toggle button[aria-pressed="true"] { background: var(--surface); color: var(--ink); }
+  .seqbox { font: 12.5px/1.7 var(--mono); word-break: break-all; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; max-height: 340px; overflow: auto; margin-top: 12px; }
+  .seqbox .r-leader, .seqbox .r-trailer { color: var(--flank); }
+  .seqbox .r-header { color: var(--header); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--header) 40%, transparent); }
+  .seqbox .r-exon { color: var(--exon); }
+  .seqbox .r-intron { color: var(--intron); }
+  .seqbox .mut { background: var(--base-t); color: var(--surface); border-radius: 2px; }
+  .seqbox .more { color: var(--ink-2); font-family: var(--body); }
+  .empty { color: var(--ink-2); font-family: var(--body); font-size: 15px; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .plain-out { font-size: 18px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin-top: 12px; white-space: pre-wrap; word-break: break-word; }
+
+  /* ---------- pipeline: real sizes from the last encode ---------- */
+  .pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; margin-top: 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  @media (max-width: 860px) { .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stage { padding: 12px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface); }
+  .stage .n { font: 600 20px var(--mono); }
+  .stage .u { font-size: 12px; color: var(--ink-2); }
+  .stage .what { font-size: 13px; font-weight: 600; margin-top: 4px; }
+
+  /* ---------- map + lab ---------- */
+  .lower { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 20px; margin-top: 20px; }
+  @media (max-width: 860px) { .lower { grid-template-columns: 1fr; } }
+  #plasmid { width: 100%; max-width: 360px; display: block; margin: 8px auto 0; }
+  #plasmid text { font-family: var(--mono); fill: var(--ink); }
+  .counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
+  .count { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .count .n { font: 600 22px var(--mono); }
+  .count .u { font-size: 13px; color: var(--ink-2); }
+  input[type="range"] { width: 100%; accent-color: var(--base-t); }
+
+  /* ---------- explainer ---------- */
+  .layers { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 14px; }
+  .layer { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .layer h3 { font: 700 17px var(--display); margin: 0 0 6px; }
+  .layer p { margin: 0; font-size: 15px; color: var(--ink-2); }
+  .layer .bio { display: block; font: 12px var(--mono); color: var(--base-a); margin-bottom: 6px; }
+  section > h2.sec { font: 700 28px var(--display); margin: 48px 0 4px; }
+  section > p.sec { color: var(--ink-2); margin: 0; max-width: 700px; }
+  footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--ink-2); font-size: 14px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <h1>Genome Cipher<span class="seq" aria-hidden="true">ATG·GCC·ATT·GAG·TAA</span></h1>
+    <p>Encrypt a message into a sequence that reads like a real protein-coding gene. It has a start codon, exons, spliced-out introns and a poly-A tail. Only your passphrase brings the message back, and it survives point mutations along the way.</p>
+    <div class="trace-card">
+      <div class="trace-head"><span id="traceLabel">Chromatogram · first 60 bases of your sequence</span><span><span class="A">A</span> <span class="C">C</span> <span class="G">G</span> <span class="T">T</span></span></div>
+      <svg id="trace" viewBox="0 0 1000 130" preserveAspectRatio="none" role="img" aria-label="Chromatogram trace of the encoded sequence"></svg>
+    </div>
+  </header>
+
+  <div class="bench">
+    <!-- ---------------- bench ---------------- -->
+    <div class="panel">
+      <div class="tabs" role="tablist" aria-label="Mode">
+        <button role="tab" id="tabEnc" aria-selected="true" aria-controls="encPane">Encode</button>
+        <button role="tab" id="tabDec" aria-selected="false" aria-controls="decPane">Decode</button>
+      </div>
+
+      <div id="encPane" role="tabpanel" aria-labelledby="tabEnc">
+        <label for="plain">Message</label>
+        <textarea id="plain">The eagle flies at midnight.</textarea>
+        <label class="drop" id="encDrop" tabindex="0">
+          <input type="file" id="encFile">
+          <span id="encFileLabel">Or choose a file to encode</span>
+        </label>
+      </div>
+
+      <div id="decPane" role="tabpanel" aria-labelledby="tabDec" hidden>
+        <label for="seqIn">Sequence <span class="hint">raw or FASTA</span></label>
+        <textarea id="seqIn" class="mono" placeholder="GCCGCCACCATG…"></textarea>
+        <label class="drop" id="decDrop" tabindex="0">
+          <input type="file" id="decFile" accept=".fasta,.fa,.dna,.txt,.seq">
+          <span id="decFileLabel">Or open a .fasta file</span>
+        </label>
+      </div>
+
+      <label for="key">Passphrase</label>
+      <div class="row">
+        <input type="password" id="key" value="mycelium spore lantern 42" autocomplete="off" spellcheck="false">
+        <button class="ghost" id="showKey" type="button" aria-pressed="false">Show</button>
+      </div>
+      <div class="strength" id="strength" aria-live="polite"></div>
+
+      <details id="adv">
+        <summary>Options</summary>
+        <div class="grid2">
+          <div>
+            <label for="ecc">Error correction</label>
+            <select id="ecc">
+              <option value="0">Off</option>
+              <option value="8">Light (4 bytes / block)</option>
+              <option value="16" selected>Standard (8 bytes / block)</option>
+              <option value="32">Strong (16 bytes / block)</option>
+              <option value="64">Extreme (32 bytes / block)</option>
+            </select>
+          </div>
+          <div>
+            <label for="iters">Key stretching</label>
+            <select id="iters">
+              <option value="100000">100k rounds (fast)</option>
+              <option value="600000" selected>600k rounds</option>
+              <option value="1500000">1.5M rounds (slow)</option>
+            </select>
+          </div>
+          <div>
+            <label for="pad">Pad length to</label>
+            <select id="pad">
+              <option value="0">No padding</option>
+              <option value="64" selected>64 bytes</option>
+              <option value="256">256 bytes</option>
+            </select>
+          </div>
+          <div>
+            <label for="wm">Watermark <span class="hint">public</span></label>
+            <input type="text" id="wm" placeholder="e.g. your name" maxlength="60">
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="fasta" checked> Output as FASTA</label>
+      </details>
+
+      <div class="actions">
+        <button class="btn primary" id="go">Encode</button>
+      </div>
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+    </div>
+
+    <!-- ---------------- readout ---------------- -->
+    <div class="panel">
+      <div class="readout-head">
+        <h2 id="readTitle">Sequence</h2>
+        <div class="seg-toggle" role="group" aria-label="Color by">
+          <button type="button" data-view="regions" aria-pressed="true">Regions</button>
+          <button type="button" data-view="bases" aria-pressed="false">Bases</button>
+        </div>
+      </div>
+      <div id="plainOut" class="plain-out" hidden></div>
+      <div class="seqbox" id="seqbox"><span class="empty">Your encoded gene appears here.</span></div>
+      <div class="legend" id="legend">
+        <span><i style="background:var(--flank)"></i>Leader &amp; tail</span>
+        <span><i style="background:var(--header)"></i>Header</span>
+        <span><i style="background:var(--exon)"></i>Exon (your data)</span>
+        <span><i style="background:var(--intron)"></i>Intron (decoy)</span>
+      </div>
+      <div class="actions">
+        <button class="btn" id="copy" disabled>Copy</button>
+        <button class="btn" id="download" disabled>Download</button>
+        <button class="btn" id="toDecode" disabled>Send to decoder</button>
+      </div>
+      <div class="pipeline" id="pipeline" aria-label="Size at each layer"></div>
+    </div>
+  </div>
+
+  <div class="lower">
+    <div class="panel">
+      <h2>Gene map</h2>
+      <p class="lede">Every region of the sequence, drawn to scale around a plasmid.</p>
+      <svg id="plasmid" viewBox="0 0 320 320" role="img" aria-label="Circular map of the gene's regions"></svg>
+      <div class="actions"><button class="btn" id="saveMap" disabled>Save map as SVG</button></div>
+    </div>
+
+    <div class="panel">
+      <h2>Mutation lab</h2>
+      <p class="lede">Damage the sequence with random point mutations, then try to read it back with the same passphrase.</p>
+      <label for="mutN">Mutations: <span id="mutNVal">10</span></label>
+      <input type="range" id="mutN" min="1" max="80" value="10">
+      <div class="actions">
+        <button class="btn" id="mutate" disabled>Mutate</button>
+        <button class="btn primary" id="repair" disabled>Decode mutated copy</button>
+      </div>
+      <div class="counts" id="mutCounts" hidden>
+        <div class="count"><div class="n" id="cNon">0</div><div class="u">in introns or flanks, ignored</div></div>
+        <div class="count"><div class="n" id="cSil">0</div><div class="u">silent, same amino acid</div></div>
+        <div class="count"><div class="n" id="cMis">0</div><div class="u">changed an amino acid, need repair</div></div>
+      </div>
+      <div class="status" id="labStatus" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <section>
+    <h2 class="sec">How the layers work</h2>
+    <p class="sec">The security comes from standard, audited cryptography. The biology is camouflage and resilience on top.</p>
+    <div class="layers">
+      <div class="layer"><span class="bio">Lock</span><h3>AES-256-GCM</h3><p>Your passphrase is stretched with PBKDF2 into keys. The message is encrypted and authenticated, so any tampering that can't be repaired is detected.</p></div>
+      <div class="layer"><span class="bio">Fresh every time</span><h3>Salt, nonce, padding</h3><p>Each encode uses new random values, and lengths are rounded up, so the same message never produces the same gene twice.</p></div>
+      <div class="layer"><span class="bio">DNA repair</span><h3>Reed-Solomon</h3><p>Parity bytes let the decoder fix damaged bytes, like the cell's repair machinery fixing mismatched bases.</p></div>
+      <div class="layer"><span class="bio">Degenerate code</span><h3>Synonymous codons</h3><p>Each amino acid has several codons. The encoder picks one at random, so silent mutations change nothing.</p></div>
+      <div class="layer"><span class="bio">Private genetic code</span><h3>Keyed alphabet</h3><p>Your key picks which 16 of 18 amino acids carry data, and in which order.</p></div>
+      <div class="layer"><span class="bio">Splicing</span><h3>Exons and introns</h3><p>Your key decides where data stops and decoy introns begin. Introns carry real splice signals (GT…AG) and are discarded on read.</p></div>
+      <div class="layer"><span class="bio">Methylation</span><h3>Case watermark</h3><p>An optional public tag rides in upper/lower case letters, readable without the key, like an epigenetic mark.</p></div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Runs entirely in your browser. Nothing is uploaded.</span>
+    <span><a href="https://github.com/MihirM204/genome-cipher">Source &amp; spec on GitHub</a></span>
+  </footer>
+</div>
+
+<!--BUNDLE-->
+<script>
+(() => {
+  const G = window.GenomeCipher;
+  const $ = (id) => document.getElementById(id);
+  const state = { mode: 'encode', encFile: null, raw: '', output: '', segments: [], stats: null, view: 'regions', mutated: null, decodedFile: null };
+  const MAX_RENDER = 6000;
+
+  // ---------------------------------------------------------- utilities
+  const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const clean = (t) => t.split(/\r?\n/).filter((l) => !/^\s*[>;]/.test(l)).join('').replace(/[\s\d]+/g, '');
+  const fmt = (n) => n.toLocaleString();
+  function setStatus(el, msg, kind) { el.textContent = msg; el.className = 'status' + (kind ? ' ' + kind : ''); }
+  function download(name, data, type) {
+    const url = URL.createObjectURL(new Blob([data], { type }));
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+  // ---------------------------------------------------------- passphrase
+  function strength() {
+    const p = $('key').value;
+    let pool = 0;
+    if (/[a-z]/.test(p)) pool += 26; if (/[A-Z]/.test(p)) pool += 26; if (/\d/.test(p)) pool += 10; if (/[^a-zA-Z\d]/.test(p)) pool += 33;
+    const bits = Math.round(p.length * Math.log2(Math.max(pool, 1)));
+    const word = bits < 50 ? 'weak' : bits < 80 ? 'fair' : 'strong';
+    $('strength').innerHTML = p ? `Roughly <b>${bits} bits</b> · ${word}${bits < 50 ? ' (use a longer phrase)' : ''}` : '';
+  }
+  $('key').addEventListener('input', strength);
+  $('showKey').addEventListener('click', (e) => {
+    const show = $('key').type === 'password';
+    $('key').type = show ? 'text' : 'password';
+    e.target.textContent = show ? 'Hide' : 'Show';
+    e.target.setAttribute('aria-pressed', String(show));
+  });
+  strength();
+
+  // ---------------------------------------------------------- mode tabs
+  function setMode(mode) {
+    state.mode = mode;
+    $('tabEnc').setAttribute('aria-selected', String(mode === 'encode'));
+    $('tabDec').setAttribute('aria-selected', String(mode === 'decode'));
+    $('encPane').hidden = mode !== 'encode';
+    $('decPane').hidden = mode !== 'decode';
+    $('go').textContent = mode === 'encode' ? 'Encode' : 'Decode';
+    setStatus($('status'), '');
+  }
+  $('tabEnc').addEventListener('click', () => setMode('encode'));
+  $('tabDec').addEventListener('click', () => setMode('decode'));
+
+  // ---------------------------------------------------------- files
+  $('encFile').addEventListener('change', (e) => {
+    state.encFile = e.target.files[0] || null;
+    $('encDrop').classList.toggle('has', !!state.encFile);
+    $('encFileLabel').textContent = state.encFile ? `${state.encFile.name} · ${fmt(state.encFile.size)} bytes (clear to use the message)` : 'Or choose a file to encode';
+  });
+  $('encDrop').addEventListener('click', (e) => {
+    if (state.encFile && e.target.id !== 'encFile') { e.preventDefault(); $('encFile').value = ''; $('encFile').dispatchEvent(new Event('change')); }
+  });
+  $('decFile').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    $('seqIn').value = await f.text();
+    $('decFileLabel').textContent = `Loaded ${f.name}`;
+    $('decDrop').classList.add('has');
+  });
+  for (const id of ['encDrop', 'decDrop']) {
+    $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $(id).querySelector('input').click(); } });
+  }
+
+  // ---------------------------------------------------------- rendering
+  function renderSequence(highlight) {
+    const box = $('seqbox');
+    const raw = state.mutated ? state.mutated.sequence : state.raw;
+    if (!raw) { box.innerHTML = '<span class="empty">Your encoded gene appears here.</span>'; return; }
+    const limit = Math.min(raw.length, MAX_RENDER);
+    const hits = new Set(highlight || []);
+    let html = '';
+    if (state.view === 'bases') {
+      for (let i = 0; i < limit; i++) {
+        const b = raw[i];
+        html += hits.has(i) ? `<span class="mut">${b}</span>` : `<span class="${b.toUpperCase()}">${b}</span>`;
+      }
+    } else {
+      for (const s of state.segments) {
+        if (s.start >= limit) break;
+        let chunk = '';
+        for (let i = s.start; i < Math.min(s.end, limit); i++) chunk += hits.has(i) ? `<span class="mut">${raw[i]}</span>` : raw[i];
+        html += `<span class="r-${s.type}">${chunk}</span>`;
+      }
+    }
+    if (raw.length > limit) html += `<span class="more"> … ${fmt(raw.length - limit)} more bases (download to see all)</span>`;
+    box.innerHTML = html;
+  }
+
+  function gaussianTrace(seq) {
+    const svg = $('trace');
+    const n = Math.min(60, seq.length);
+    const W = 1000, H = 130, base = 104, step = W / n;
+    const colors = { A: css('--base-a'), C: css('--base-c'), G: css('--base-g'), T: css('--base-t') };
+    let paths = '';
+    const calls = [];
+    // deterministic pseudo-random peak heights from the bases themselves
+    let h = 7;
+    const height = () => { h = (h * 1103515245 + 12345) & 0x7fffffff; return 0.55 + (h % 1000) / 2300; };
+    const peaks = [];
+    for (let i = 0; i < n; i++) peaks.push({ b: seq[i].toUpperCase(), x: step * (i + 0.5), a: height() });
+    for (const b of 'ACGT') {
+      let d = '';
+      for (let x = 0; x <= W; x += 4) {
+        let y = 0;
+        for (const p of peaks) {
+          const dx = x - p.x;
+          if (Math.abs(dx) > step * 2) continue;
+          y += (p.b === b ? p.a : 0.04) * Math.exp(-(dx * dx) / (2 * (step * 0.28) ** 2));
+        }
+        d += (x === 0 ? 'M' : 'L') + x + ' ' + (base - y * 86).toFixed(1);
+      }
+      paths += `<path d="${d}" stroke="${colors[b]}" pathLength="1"/>`;
+    }
+    for (const p of peaks) calls.push(`<text x="${p.x.toFixed(1)}" y="124" fill="${colors[p.b]}">${p.b}</text>`);
+    svg.classList.remove('draw');
+    svg.innerHTML = `<g>${paths}</g><g class="calls">${calls.join('')}</g>`;
+    void svg.getBoundingClientRect();
+    svg.classList.add('draw');
+  }
+
+  function renderPlasmid() {
+    const svg = $('plasmid');
+    const total = state.raw.length;
+    if (!total) { svg.innerHTML = ''; return; }
+    const cx = 160, cy = 160, r = 118;
+    const colorOf = { leader: css('--flank'), trailer: css('--flank'), header: css('--header'), exon: css('--exon'), intron: css('--intron') };
+    const widthOf = { leader: 16, trailer: 16, header: 16, exon: 18, intron: 8 };
+    const pt = (frac, rad) => { const a = frac * 2 * Math.PI - Math.PI / 2; return [cx + rad * Math.cos(a), cy + rad * Math.sin(a)]; };
+    let arcs = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${css('--line')}" stroke-width="2"/>`;
+    for (const s of state.segments) {
+      const a0 = s.start / total, a1 = Math.max(s.end / total - 0.0015, a0 + 0.001);
+      const [x0, y0] = pt(a0, r), [x1, y1] = pt(a1, r);
+      const large = a1 - a0 > 0.5 ? 1 : 0;
+      arcs += `<path d="M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}" fill="none" stroke="${colorOf[s.type]}" stroke-width="${widthOf[s.type]}"><title>${s.type} · ${fmt(s.end - s.start)} bp</title></path>`;
+    }
+    for (let k = 0; k < 4; k++) {
+      const [x, y] = pt(k / 4, r - 26);
+      arcs += `<text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" font-size="10" text-anchor="middle" fill-opacity="0.6">${fmt(Math.round((k / 4) * total))}</text>`;
+    }
+    const st = state.stats;
+    arcs += `<text x="${cx}" y="${cy - 6}" font-size="22" font-weight="600" text-anchor="middle">${fmt(total)} bp</text>`;
+    if (st) arcs += `<text x="${cx}" y="${cy + 16}" font-size="11" text-anchor="middle" fill-opacity="0.7">${st.exons} exons · ${st.introns} introns</text>`;
+    svg.innerHTML = arcs;
+    $('saveMap').disabled = false;
+  }
+
+  function renderPipeline() {
+    const st = state.stats;
+    const box = $('pipeline');
+    if (!st) { box.innerHTML = ''; return; }
+    const stages = [
+      [st.inputBytes, 'bytes', 'Your input'],
+      [st.paddedBytes, 'bytes', 'Framed + padded'],
+      [st.ciphertextBytes, 'bytes', 'Encrypted + tag'],
+      [st.eccBytes, 'bytes', 'With repair parity'],
+      [st.codingCodons, 'codons', 'Exon codons'],
+      [st.bases, 'bases', 'Finished gene'],
+    ];
+    box.innerHTML = stages.map(([n, u, w]) => `<div class="stage"><div class="n">${fmt(n)}</div><div class="u">${u}</div><div class="what">${w}</div></div>`).join('');
+  }
+
+  function showResult() {
+    $('plainOut').hidden = true;
+    $('seqbox').hidden = false;
+    $('legend').hidden = false;
+    $('readTitle').textContent = 'Sequence';
+    renderSequence();
+    gaussianTrace(state.raw);
+    $('traceLabel').textContent = `Chromatogram · first 60 of ${fmt(state.raw.length)} bases`;
+    renderPlasmid();
+    renderPipeline();
+    for (const id of ['copy', 'download', 'toDecode', 'mutate']) $(id).disabled = false;
+    $('repair').disabled = true;
+    $('mutCounts').hidden = true;
+    setStatus($('labStatus'), '');
+  }
+
+  document.querySelectorAll('.seg-toggle button').forEach((b) => b.addEventListener('click', () => {
+    state.view = b.dataset.view;
+    document.querySelectorAll('.seg-toggle button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    renderSequence(state.mutated ? state.mutated.positions : null);
+  }));
+
+  // ---------------------------------------------------------- encode / decode
+  async function run() {
+    const key = $('key').value;
+    const btn = $('go');
+    btn.disabled = true;
+    setStatus($('status'), state.mode === 'encode' ? 'Stretching key and encoding…' : 'Stretching key and decoding…');
+    const t0 = performance.now();
+    try {
+      if (state.mode === 'encode') {
+        const opts = {
+          ecc: Number($('ecc').value),
+          iterations: Number($('iters').value),
+          pad: Number($('pad').value),
+          watermark: $('wm').value.trim(),
+          format: $('fasta').checked ? 'fasta' : 'raw',
+        };
+        let input = $('plain').value;
+        if (state.encFile) {
+          input = new Uint8Array(await state.encFile.arrayBuffer());
+          opts.filename = state.encFile.name;
+        }
+        const r = await G.encodeDetailed(input, key, opts);
+        Object.assign(state, { raw: r.raw, output: r.sequence, segments: r.segments, stats: r.stats, mutated: null, decodedFile: null });
+        showResult();
+        setStatus($('status'), `Encoded ${fmt(r.stats.inputBytes)} bytes into ${fmt(r.stats.bases)} bases in ${Math.round(performance.now() - t0)} ms.`, 'ok');
+      } else {
+        const text = $('seqIn').value;
+        const d = await G.decodeDetailed(text, key);
+        const raw = clean(text);
+        Object.assign(state, { raw, output: text, segments: d.segments, stats: null, mutated: null, decodedFile: d.kind === 'text' ? null : d });
+        showResult();
+        $('pipeline').innerHTML = '';
+        $('readTitle').textContent = 'Decoded';
+        const out = $('plainOut');
+        out.hidden = false;
+        if (d.kind === 'text') out.textContent = d.text;
+        else out.textContent = `${d.filename || 'Binary data'} · ${fmt(d.bytes.length)} bytes. Use Download to save it.`;
+        const fixed = d.corrected.header + d.corrected.body;
+        let msg = `Decoded and verified.${fixed ? ` Repaired ${fixed} damaged byte${fixed === 1 ? '' : 's'}.` : ''}`;
+        if (d.watermark) msg += ` Watermark: “${d.watermark}”.`;
+        setStatus($('status'), msg, 'ok');
+      }
+    } catch (e) {
+      setStatus($('status'), e.message, 'bad');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('go').addEventListener('click', run);
+
+  // ---------------------------------------------------------- readout actions
+  $('copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(state.output); setStatus($('status'), 'Copied to clipboard.', 'ok'); }
+    catch { setStatus($('status'), 'Copy was blocked by the browser. Use Download instead.', 'bad'); }
+  });
+  $('download').addEventListener('click', () => {
+    if (state.decodedFile) {
+      download(state.decodedFile.filename || 'decoded.bin', state.decodedFile.bytes, 'application/octet-stream');
+    } else if (state.mode === 'decode' && !$('plainOut').hidden) {
+      download('decoded.txt', $('plainOut').textContent, 'text/plain');
+    } else {
+      const fasta = state.output.startsWith('>');
+      download(fasta ? 'sequence.fasta' : 'sequence.dna', state.output, 'text/plain');
+    }
+  });
+  $('toDecode').addEventListener('click', () => {
+    $('seqIn').value = state.mutated ? state.mutated.sequence : state.output;
+    setMode('decode');
+    $('seqIn').focus();
+  });
+  $('saveMap').addEventListener('click', () => {
+    const svg = $('plasmid').outerHTML.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+    download('gene-map.svg', svg, 'image/svg+xml');
+  });
+
+  // ---------------------------------------------------------- mutation lab
+  $('mutN').addEventListener('input', () => { $('mutNVal').textContent = $('mutN').value; });
+  $('mutate').addEventListener('click', () => {
+    const m = G.mutate(state.raw, { count: Number($('mutN').value) });
+    state.mutated = m;
+    const segAt = (p) => state.segments.find((s) => p >= s.start && p < s.end);
+    let non = 0, sil = 0, mis = 0;
+    const coding = (s) => s && (s.type === 'exon' || s.type === 'header');
+    for (const p of m.positions) {
+      const s = segAt(p);
+      if (!coding(s)) { non++; continue; }
+      const off = s.start + Math.floor((p - s.start) / 3) * 3;
+      const before = G.CODON_TO_AA.get(state.raw.slice(off, off + 3).toUpperCase());
+      const after = G.CODON_TO_AA.get(m.sequence.slice(off, off + 3).toUpperCase());
+      if (before === after) sil++; else mis++;
+    }
+    $('cNon').textContent = non; $('cSil').textContent = sil; $('cMis').textContent = mis;
+    $('mutCounts').hidden = false;
+    $('repair').disabled = false;
+    renderSequence(m.positions);
+    setStatus($('labStatus'), `Added ${m.positions.length} mutations. They're highlighted in the sequence.`);
+  });
+  $('repair').addEventListener('click', async () => {
+    setStatus($('labStatus'), 'Decoding the damaged copy…');
+    $('repair').disabled = true;
+    try {
+      const d = await G.decodeDetailed(state.mutated.sequence, $('key').value);
+      const fixed = d.corrected.header + d.corrected.body;
+      const what = d.kind === 'text' ? `“${d.text.length > 80 ? d.text.slice(0, 80) + '…' : d.text}”` : `${d.filename || 'the file'} (${fmt(d.bytes.length)} bytes)`;
+      setStatus($('labStatus'), `Recovered ${what}. Repaired ${fixed} damaged byte${fixed === 1 ? '' : 's'}.`, 'ok');
+    } catch (e) {
+      setStatus($('labStatus'), `Too much damage: ${e.message} Try fewer mutations or stronger error correction.`, 'bad');
+    } finally {
+      $('repair').disabled = false;
+    }
+  });
+
+  // first paint: encode the sample so the page is never empty
+  run();
+})();
+</script>
+</body>
+</html>
