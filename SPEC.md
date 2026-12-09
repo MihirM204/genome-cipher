@@ -1,117 +1,283 @@
-# Genome Cipher format, version 1
+# Genome Cipher format, version 2
 
-This document defines the exact sequence format, so that any implementation can read and write it, and states what the format does and does not protect.
+This document defines every byte and base that Genome Cipher writes, so independent implementations can interoperate. The JavaScript library (`src/`) and the Python port (`python/`) both follow it, and the cross-language tests check that they agree.
 
-## Overview
+Version 2 adds public-key encryption, signatures and two new ways to write data as DNA. Readers must still accept version 1 genes (see [Version 1](#version-1-read-only)).
 
-```
-plaintext ─► frame + pad ─► AES-256-GCM ─► Reed-Solomon ─► keyed genetic code
-          ─► random synonymous codons ─► keyed exon/intron layout ─► gene
-```
+## Contents
 
-A sequence is a string over `A C G T`. Readers must ignore letter case for decoding, ignore lines starting with `>` or `;` (FASTA headers and comments), and ignore whitespace and digits.
+1. [Conventions](#conventions)
+2. [The envelope](#the-envelope) (shared by gene and pool modes)
+3. [Identities](#identities)
+4. [Gene mode](#gene-mode)
+5. [Glow mode](#glow-mode)
+6. [Pool mode](#pool-mode)
+7. [Version 1 (read-only)](#version-1-read-only)
+8. [Threat model](#threat-model)
 
-## Layout
+## Conventions
 
-| Region  | Length (bases) | Contents |
-|---------|----------------|----------|
-| Leader  | 12             | `GCCGCCACC` (Kozak consensus) + `ATG` (start codon) |
-| Header  | 240            | 40 bytes as 80 codons, public alphabet |
-| Body    | variable       | exons (coding) interleaved with introns (decoy) |
-| Trailer | 21             | stop codon (`TAA`, `TAG` or `TGA`) + `AATAAA` + 12 × `A` |
+- Integers are big-endian. `||` is concatenation. `u32(x)` is 4 bytes.
+- Sequences use `A C G T`. Readers ignore letter case, lines starting with `>` or `;`, whitespace and digits.
+- **Genetic code:** the standard table. Codon order where it matters is stated explicitly.
+- **Reed-Solomon (RS):** GF(2⁸), primitive polynomial `0x11d`, generator roots α⁰…α^(n−1) for `n` parity bytes. Data is split into chunks of `255 − n` bytes, and each chunk is followed by its `n` parity bytes (the last chunk may be shorter). `n = 0` means no coding.
+- **Nibble codons:** a byte becomes two nibbles, high first. Each nibble selects an amino acid from a 16-letter alphabet, and each amino acid is written as any of its synonymous codons (writers choose uniformly at random). A reader maps a codon outside the alphabet to nibble 0 and leaves the damage to RS.
+- **Public alphabet:** `A C D E F G H I K L N P Q R S T` → nibbles 0–15.
+- **Carrier amino acids** (18): `A C D E F G H I K L N P Q R S T V Y`. Methionine, tryptophan and stop are never used, so coding regions contain no in-frame start or stop codons.
+- **Keyed stream:** `Stream(key, label) = HMAC-SHA256(key, label || u32(0)) || HMAC-SHA256(key, label || u32(1)) || …`
+- **splitmix32 PRNG**, used by pool mode:
 
-## Byte-to-codon mapping
+  ```
+  state = seed
+  next():
+    state = (state + 0x9E3779B9) mod 2³²
+    z = state
+    z = ((z xor (z >> 16)) × 0x85EBCA6B) mod 2³²
+    z = ((z xor (z >> 13)) × 0xC2B2AE35) mod 2³²
+    return z xor (z >> 16)
+  ```
 
-Each byte is split into two nibbles, high nibble first. Each nibble selects an amino acid from a 16-letter alphabet. Each amino acid is written as one of its synonymous codons from the standard genetic code, chosen uniformly at random by the writer.
+  Reference values: seed 42 gives `939911724, 3948730756, 321366731`.
 
-- **Carrier amino acids** (18): `A C D E F G H I K L N P Q R S T V Y`. Methionine, tryptophan and stop are never used, so the coding region has no in-frame start or stop codons.
-- **Header alphabet** (public, fixed): `A C D E F G H I K L N P Q R S T` → nibbles 0–15.
-- **Body alphabet** (keyed): Fisher-Yates shuffle of the 18 carriers. For `i` from 17 down to 1, swap positions `i` and `s[17 − i] mod (i + 1)`, where `s` is the first 17 bytes of `Stream("genome-cipher/v1/aa-map")`. Take the first 16 as nibbles 0–15.
+## The envelope
 
-A reader maps any codon whose amino acid is outside the alphabet to nibble 0 and leaves the damage for Reed-Solomon to repair.
+A byte-level container. Gene mode and pool mode both carry one envelope.
 
-## Header (32 bytes + 8 parity)
+### Header
 
-| Offset | Size | Field |
-|--------|------|-------|
-| 0      | 1    | version = `1` |
-| 1      | 1    | PBKDF2 iterations ÷ 10,000 (1–255) |
-| 2      | 1    | body ECC parity bytes per codeword (0, or even 2–128) |
-| 3      | 1    | reserved, `0` |
-| 4      | 16   | salt |
-| 20     | 12   | AES-GCM nonce |
-
-The 32 bytes are protected by Reed-Solomon with 8 parity bytes (fixes 4 bad bytes). The 32 header bytes are also the AES-GCM additional authenticated data, so any change that survives repair fails authentication.
-
-## Keys
-
-```
-bits      = PBKDF2-HMAC-SHA256(NFC(passphrase), salt, iterations, 512 bits)
-aesKey    = bits[0..32)
-structKey = bits[32..64)
-Stream(label) = HMAC-SHA256(structKey, label || uint32_be(0))
-             || HMAC-SHA256(structKey, label || uint32_be(1)) || …
-```
-
-## Payload frame (inside the encryption)
+The header is public. It is also the AES-GCM associated data, so any change to it fails authentication.
 
 | Offset | Size | Field |
-|--------|------|-------|
-| 0      | 1    | kind: 0 = bytes, 1 = UTF-8 text, 2 = file |
-| 1      | 4    | data length, big-endian |
-| 5      | 1    | file name length `n` |
-| 6      | n    | file name, UTF-8 |
-| 6 + n  | len  | data |
-| …      | …    | random padding up to a multiple of `pad` bytes |
+|---|---|---|
+| 0 | 1 | version = `2` |
+| 1 | 1 | mode: `1` = passphrase, `2` = recipients |
+| 2 | 1 | passphrase mode: PBKDF2 iterations ÷ 10,000 (1–255); otherwise `0` |
+| 3 | 1 | recipients mode: recipient count `n` (1–32); otherwise `0` |
+| 4 | 16 | salt |
+| 20 | 12 | AES-GCM nonce |
+| 32 | 80 × n | recipient stanzas |
 
-The frame is encrypted with AES-256-GCM (`aesKey`, nonce, AAD = header), giving frame length + 16 bytes. The ciphertext is split into chunks of `255 − ecc` bytes, and each chunk gets `ecc` Reed-Solomon parity bytes (GF(2⁸), polynomial `0x11d`, generator roots α⁰…α^(ecc−1)). The last chunk may be shorter.
+Header length is `32 + 80n`.
 
-## Exon/intron layout
+### Keys
 
-Let `L = Stream("genome-cipher/v1/layout")`, read one byte at a time. Exon lengths are `8 + (byte mod 41)` codons; intron lengths are `24 + (byte mod 73)` bases.
-
-**Writer**, with `N` body codons:
-
-```
-loop:
-  e = exon length from next byte
-  if e ≥ remaining codons: write the remaining codons as the final exon; stop
-  write e codons as an exon
-  write an intron whose length comes from the next byte
-```
-
-**Reader**, with `B` body bases (total length − 252 − 21):
+**Passphrase mode**
 
 ```
-loop:
-  e = exon length from next byte
-  if 3e ≥ remaining bases: the rest is the final exon; stop
-  read 3e bases as an exon
-  skip an intron whose length comes from the next byte
+bits = PBKDF2-HMAC-SHA256(NFC(passphrase), salt, iterations, 64 bytes)
 ```
 
-These two loops always agree, so the reader never needs the message length. Intron contents are never read. Writers fill them with a `GT[A/G]AGT` donor site, random bases, a `TACTAAC` branch point, an 8-base pyrimidine tract and an `AG` acceptor site.
+**Recipients mode.** The writer picks a random 32-byte `fileKey`, then:
 
-## Methylation watermark (optional, public)
+```
+bits = HKDF-SHA256(ikm = fileKey, salt = salt, info = "genome-cipher/v2/keys", 64 bytes)
+```
 
-Letter case carries a public bit stream. The pattern `[len][len bytes of UTF-8]` repeats over the whole sequence; base `j` is lowercase when bit `7 − (j mod 8)` of pattern byte `⌊j/8⌋ mod (len + 1)` is 1. Readers verify a second copy when it fits. The watermark is not encrypted or authenticated. Anyone can read it, and copying text through tools that change case destroys it.
+For each recipient public key `R` (its X25519 half), the writer makes an 80-byte stanza:
+
+```
+eph       = fresh X25519 key pair
+shared    = X25519(eph.private, R)              # reject an all-zero result
+kek       = HKDF-SHA256(shared, salt = eph.public || R, info = "genome-cipher/v2/wrap", 32 bytes)
+stanza    = eph.public (32) || AES-256-GCM(kek, nonce = 0¹², aad = header[0..32), fileKey) (48)
+```
+
+A reader tries each stanza with its own X25519 key and uses the first one that authenticates. Stanzas do not name their recipient.
+
+Then `aesKey = bits[0..32)` and `structKey = bits[32..64)`. The structure key drives gene-mode layout only.
+
+### Frame
+
+The frame is the plaintext inside the encryption.
+
+| Field | Size |
+|---|---|
+| kind: `0` bytes, `1` UTF-8 text, `2` file | 1 |
+| flags: bit 0 = signed | 1 |
+| data length `len` | 4 |
+| file name length `m` | 1 |
+| file name, UTF-8 | m |
+| data | len |
+| signature block (if signed) | 128 |
+| random padding, up to a multiple of `pad` bytes (default 64) | … |
+
+Call the first `7 + m + len` bytes the frame **body**. The signature block is:
+
+```
+signer X25519 public (32) || signer Ed25519 public (32) ||
+Ed25519-Sign("genome-cipher/v2/sig" || header || body) (64)
+```
+
+Readers report the signer's public key and whether the signature is valid. Deciding whether to trust that key is up to the reader.
+
+### Encryption
+
+```
+ciphertext = AES-256-GCM(aesKey, nonce, aad = header, frame)    # 16-byte tag
+```
+
+## Identities
+
+An identity is an X25519 key (to receive) plus an Ed25519 key (to sign).
+
+| String | Contents |
+|---|---|
+| Public key | `gcpub1` + base64url(xPub (32) ‖ edPub (32) ‖ SHA-256(xPub ‖ edPub)[0..4)) — the last 4 bytes are a typo-catching checksum |
+| Secret key | `GC-SECRET-1-` + base64url(xPkcs8 (48) ‖ edPkcs8 (48) ‖ xPub (32) ‖ edPub (32)) |
+| Fingerprint | the first 6 bytes of SHA-256(xPub ‖ edPub), 2 bits per base (`00`=A, `01`=C, `10`=G, `11`=T), most significant first, in groups of 6: `TCACAA-CAGAGG-TCCAAT-TGTTCT` |
+
+base64url uses no padding. The private keys are PKCS#8 DER (RFC 8410).
+
+## Gene mode
+
+One envelope written as one protein-coding gene.
+
+| Region | Bases | Contents |
+|---|---|---|
+| Leader | 12 | `GCCGCCACC` (Kozak) + `ATG` |
+| Preamble | 96 | 8 bytes + 8 RS parity, public alphabet: `[2, ecc, n, 0, 0, 0, 0, 0]` |
+| Header | variable | the envelope header (`32 + 80n` bytes) with RS parity 16, public alphabet |
+| Body | variable | exons and introns (below) |
+| Trailer | 21 | `TAA`, `TAG` or `TGA` + `AATAAA` + 12 × `A` |
+
+**Body.** RS-encode the ciphertext with `ecc` parity bytes (0, or an even number 2–128; default 16). Write it as nibble codons using the **keyed alphabet**: Fisher–Yates-shuffle the 18 carriers, swapping positions `i` and `s[17 − i] mod (i + 1)` for `i` = 17 down to 1, where `s` is the first 17 bytes of `Stream(structKey, "genome-cipher/v2/aa-map")`. Keep the first 16.
+
+**Layout.** Read `L = Stream(structKey, "genome-cipher/v2/layout")` one byte at a time. An exon is `8 + (b mod 41)` codons; an intron is `24 + (b mod 73)` bases.
+
+```
+writer, N body codons:                    reader, B = total − (12 + 96 + header) − 21 bases:
+loop:                                     loop:
+  e = exon length (next byte)               e = exon length (next byte)
+  if e ≥ remaining codons:                  if 3e ≥ remaining bases:
+    write the rest as the last exon; stop     the rest is the last exon; stop
+  write e codons                            read 3e bases
+  write an intron (next byte = length)      skip an intron (next byte = length)
+```
+
+Intron contents are never read. Writers use `GT[A|G]AGT` + random bases + `TACTAAC` + 8 pyrimidines + `AG`.
+
+**Watermark (optional, public).** Letter case carries the pattern `[len][len bytes UTF-8]`, repeated. Base `j` is lowercase when bit `7 − (j mod 8)` of pattern byte `⌊j/8⌋ mod (len + 1)` is 1. Readers check a second copy when one fits. The watermark is not encrypted or authenticated.
+
+**Detection.** After the leader, try to read the 96-base preamble. If RS decodes it and byte 0 is `2`, it is version 2; otherwise read it as version 1.
+
+## Glow mode
+
+A short passphrase-protected message hidden in the synonymous codons of a real protein. The DNA still encodes that protein exactly.
+
+**Capacity.** For a protein of amino acids `a₁…aₘ`, let `kᵢ` be the number of synonymous codons of `aᵢ`, and `N = ∏ kᵢ`. Let `L` be the largest integer with `256^L ≤ N`. The message may be at most `min(L − 17, 255)` bytes. EGFP (239 amino acids) gives `L = 46`, so 29 message bytes.
+
+**Hidden bytes** (`L` in total):
+
+```
+salt  = 8 random bytes
+key   = PBKDF2-HMAC-SHA256(NFC(passphrase), salt, 600,000, 32 bytes)
+frame = len(message) (1) || message || random bytes, to L − 16 bytes
+data  = salt || AES-256-GCM(key, nonce = 0¹², no aad, frame) with a 64-bit tag
+```
+
+The iteration count is not stored. Readers assume 600,000 unless told otherwise.
+
+**Writing.** `X = data` as an integer. Add `256^L × r`, with `r` uniform in `[0, ⌊N / 256^L⌋)`, so the top digits are uniform too. Then, for each amino acid in order, take `d = X mod kᵢ`, write the `d`-th of its synonyms in **alphabetical** order (`A < C < G < T`), and set `X = ⌊X / kᵢ⌋`. Append `TAA`.
+
+**Reading.** Read codons up to the first stop, translate them to get the protein (so no protein list is needed), rebuild `X` from the digits, take `X mod 256^L`, and decrypt.
+
+## Pool mode
+
+One envelope written as many short, independent DNA fragments ("oligos"), using a fountain code so that any large enough subset decodes, in any order.
+
+### Stream and chunks
+
+```
+stream = u32(len(envelope)) || envelope, zero-padded to a multiple of 24 bytes
+K      = len(stream) / 24 source chunks        # 1 ≤ K ≤ 65535
+```
+
+### Precode
+
+There are `S = ⌈K / 20⌉ + 6` sparse parity chunks and 4 dense parity chunks. For each source chunk `i`, with `g = splitmix32(0x50524543 xor i)`:
+
+- take `next() mod S` until there are 3 distinct values: the sparse checks it joins
+- `d = next()`: it also joins dense check `S + h` when bit `h` of `d` is set (`h` = 0…3)
+
+Each parity chunk is the XOR of the source chunks that join it. The `M = K + S + 4` intermediate chunks are the source chunks followed by the parity chunks.
+
+### Droplets
+
+A droplet with seed `s` is the XOR of the intermediate chunks returned by `neighbors(s, M)`:
+
+```
+g = splitmix32(s)
+u = g.next()
+degree = smallest d ≥ 1 with d = M or CDF[d] > u
+take g.next() mod M until there are `degree` distinct indices
+```
+
+`CDF` is the robust soliton distribution with `c = 0.1` and `δ = 0.05`, made integer so all implementations agree:
+
+```
+S' = max(1, c · ln(M/δ) · √M)
+p  = max(1, min(M, ⌊M / S'⌋))
+w[d] = ρ(d) + τ(d), where ρ(1) = 1/M and ρ(d) = 1/(d(d−1)) otherwise;
+       τ(d) = S'/(M·d) for d < p, S'·ln(S'/δ)/M for d = p, 0 otherwise
+CDF[d] = round(round(Σ_{j≤d} w[j] / Σ w · 10⁹) × 4.294967296), and CDF[M] = 2³²
+```
+
+`round` rounds halves up. Summations run in increasing `d`.
+
+### Oligo layout
+
+```
+payload  = u32(seed) || u16(K xor (seed mod 2¹⁶)) || droplet (24) || RS parity (6)   # 36 bytes
+payload  = payload xor W, where W[i] = splitmix32(0x67637031).next() mod 256, for i = 0..35
+bases    = 2 bits per base, most significant first: 00 = A, 01 = C, 10 = G, 11 = T   # 144 bases
+oligo    = CTGACACTGATGCATCCGAA || bases || TCTGCAACGATCGTACTGAC                       # 184 bases
+```
+
+The flanking sequences are fixed. The second is the reverse complement of `GTCAGTACGATCGTTGCAGA`.
+
+**Encoder choices (not part of the format).** The reference encoder draws seeds at random and keeps only oligos with 40–60% GC, no run of more than 3 identical bases, and no BsaI or BsmBI site on either strand. It writes about `1.5K + 2` oligos by default.
+
+### Decoding
+
+1. For each read, try both strands. A read is usable when it is within one base of 184 long and either flank is within 5 mismatches.
+2. Decode the 144-base middle: un-whiten it, then RS-correct it. If it is one base too long or too short, try every single-base deletion or insertion, and accept a repair that RS confirms with at most one further correction.
+3. Group reads that still fail by shared 8-mers, build an alignment consensus per group, and decode that.
+4. Take the most common `K`. For each seed, take the most common droplet. Solve the system by peeling, then Gaussian elimination over GF(2), with the precode checks added as equations whose right-hand side is zero.
+5. Join the `K` source chunks, read the length prefix, and open the envelope.
+
+## Version 1 (read-only)
+
+Version 1 genes have the same leader and trailer. After the leader comes a 32-byte header with 8 RS parity bytes (240 bases, public alphabet):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | version = `1` |
+| 1 | 1 | iterations ÷ 10,000 |
+| 2 | 1 | body ECC |
+| 3 | 1 | `0` |
+| 4 | 16 | salt |
+| 20 | 12 | nonce |
+
+The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The labels are `genome-cipher/v1/layout` and `genome-cipher/v1/aa-map`, and the AAD is the 32 header bytes. The frame is `kind (1) || u32 len || name length (1) || name || data || padding`, with no flags byte and no signatures.
 
 ## Threat model
 
 **Protects against**
-- Reading the message without the passphrase: AES-256-GCM, with keys stretched by PBKDF2.
-- Undetected tampering: any change that error correction cannot undo fails GCM authentication.
-- Recognizing repeated messages: fresh salt and nonce per message, random synonymous codons, random padding bytes.
-- Learning exact message length: lengths are rounded up to the pad size.
-- Random substitutions in storage or transmission: up to `ecc/2` bad bytes per 255-byte codeword in the body, and 4 in the header. Synonymous ("silent") mutations and anything inside introns need no repair.
+
+- **Reading without the key:** AES-256-GCM, with PBKDF2 (600,000 rounds by default) or X25519 key agreement.
+- **Undetected tampering:** any change that error correction cannot undo fails authentication.
+- **Spotting repeated messages:** fresh salt and nonce, random synonymous codons, random padding.
+- **Learning exact length:** gene and pool frames are padded to 64 bytes by default.
+- **Sender forgery** (when signed): Ed25519 over the header and frame body.
+- **Substitutions:** gene mode repairs up to `ecc/2` bad bytes per 255-byte codeword, and the header up to 4 (preamble) and 8 per codeword. Pool mode tolerates lost oligos, substitutions, single insertions or deletions per read, and noisier reads through consensus.
 
 **Does not protect against**
-- Weak passphrases. PBKDF2 slows guessing, but a short or common passphrase can still be found. Use a long random one.
-- Someone who knows the format. The leader, header and trailer are recognizable, and the header shows the version, iteration count and ECC level. The biology is camouflage, not secrecy; the security comes entirely from AES-GCM and the passphrase.
-- Insertions or deletions of bases. These shift the reading frame and break decoding. Only substitutions are repaired.
-- Biological plausibility under expert analysis. The output resembles a gene to a casual reader or a simple scanner, not to a bioinformatician.
-- Watermark privacy. It is public by design.
 
-## Versioning
+- **Weak passphrases.** PBKDF2 slows guessing but cannot save a short or common one.
+- **Someone who knows the format.** Gene leaders, preambles and trailers are recognisable. Headers reveal the mode, iteration count, ECC level and number of recipients. The biology is camouflage, not secrecy.
+- **Glow-mode detection by statistics.** Synonymous codons are chosen uniformly rather than with a real organism's codon bias, so careful analysis can tell a glowing gene from a natural one. The 64-bit tag also gives weaker forgery resistance than the full 128-bit tag.
+- **Insertions and deletions in gene and glow modes.** These shift the reading frame and break decoding.
+- **Hiding who a message is for.** Recipient stanzas are anonymous, but their count is public.
+- **Watermark privacy.** It is public by design.
 
-Readers must reject unknown version numbers. Any change to this document that alters bytes on the wire requires a new version.
+The code has not had an independent security audit.

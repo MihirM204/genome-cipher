@@ -1,7 +1,7 @@
 {
   "name": "genome-cipher",
-  "version": "1.0.0",
-  "description": "Authenticated encryption that writes your data as a realistic protein-coding gene: AES-256-GCM, Reed-Solomon repair, synonymous codons, keyed exon/intron layout.",
+  "version": "2.0.0",
+  "description": "Encryption that lives in DNA: secret genes, messages hidden in real proteins, and fountain-coded DNA storage pools. AES-256-GCM, X25519, Ed25519.",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
@@ -19,7 +19,8 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.js",
-    "build": "node scripts/build-demo.js"
+    "build": "node scripts/build-demo.js",
+    "test:cross": "node test/cross/js_make.mjs && cd python && python3 -m pytest tests -q && cd .. && node test/cross/js_verify.mjs"
   },
   "engines": {
     "node": ">=18.17"
@@ -27,10 +28,12 @@
   "keywords": [
     "encryption",
     "dna",
+    "dna-storage",
     "steganography",
-    "biomimicry",
-    "aes-gcm",
+    "fountain-code",
     "reed-solomon",
+    "aes-gcm",
+    "x25519",
     "fasta"
   ],
   "author": "Mihir Mahale",
