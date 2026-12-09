@@ -5,59 +5,87 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import * as gc from '../src/index.js';
 
-const HELP = `genome-cipher — encrypt data into a realistic synthetic gene
+const HELP = `genome-cipher — encryption that lives in DNA
 
-Usage
-  genome-cipher encode [text] [options]     encrypt text, a file (-i) or stdin
-  genome-cipher decode [options]            decrypt a sequence from -i or stdin
-  genome-cipher inspect [options]           show public header facts (no key)
-  genome-cipher mutate --count N [options]  add N random point mutations
+Modes (encode --mode)
+  gene   one realistic synthetic gene (default)
+  glow   hidden in the codons of a real protein (default EGFP); short messages
+  pool   a fountain-coded pool of synthesis-ready oligos, for real DNA storage
 
-Options
-  -i, --input <file>       read from a file (encode: stored with its file name)
-  -o, --output <file>      write the result to a file
-  -f, --fasta              output FASTA instead of a raw sequence
-  -w, --watermark <text>   hide public text in letter case ("methylation")
-      --ecc <n>            Reed-Solomon parity bytes per codeword (default 16)
-      --iterations <n>     PBKDF2 iterations (default 600000)
-      --pad <n>            pad plaintext to a multiple of n bytes (default 64)
-      --count <n>          mutations to add (mutate)
+Commands
+  encode [text]          encrypt text, a file (-i) or stdin
+  decode                 decrypt any mode (auto-detected) from -i or stdin
+  keygen -o <file>       create an identity; prints your public key
+  pubkey --identity <f>  print the public key of an identity
+  inspect                public facts about a sequence (no key needed)
+  check                  synthesis report: GC, runs, restriction sites
+  capacity [protein]     how many bytes glow mode can hide
+  mutate --count N       add N random point mutations
+  simulate               simulate sequencing a pool (errors, dropout, coverage)
 
-Passphrase (first match wins)
-      --key-file <file>    read the passphrase from a file
-      GENOME_CIPHER_KEY    environment variable
-      --key <text>         on the command line (visible in shell history)
-      (otherwise you are prompted)
+Encode options
+  -m, --mode <gene|glow|pool>
+  -r, --recipient <gcpub1…>   encrypt to a public key (repeatable); no passphrase
+      --sign <file>           sign with your identity
+  -p, --protein <name|seq>    glow carrier (default EGFP)
+  -f, --fasta                 gene: FASTA output
+      --csv                   pool: CSV for ordering oligos
+  -w, --watermark <text>      gene: public case watermark
+      --ecc <n> --iterations <n> --pad <n> --redundancy <x>
+
+Common
+  -i, --input <file>   -o, --output <file>
+      --identity <file>   your secret key (to decode public-key messages)
+      --key-file <file> | GENOME_CIPHER_KEY | --key <text> | prompt
+
+Simulate options
+  --coverage 5 --sub 0.005 --ins 0.0005 --del 0.0005 --dropout 0.02 --seed N
 
 Examples
-  genome-cipher encode "meet at noon" --fasta -o note.fasta
-  genome-cipher decode -i note.fasta
-  genome-cipher encode -i report.pdf -o report.dna
+  genome-cipher keygen -o me.key
+  genome-cipher encode "launch at dawn" -r gcpub1… --sign me.key -o note.dna
+  genome-cipher decode -i note.dna --identity me.key
+  genome-cipher encode "meet 9pm" --mode glow -o gfp.dna
+  genome-cipher encode -i photo.jpg --mode pool --csv -o order.csv
+  genome-cipher simulate -i pool.fasta --coverage 8 --sub 0.03 | genome-cipher decode
 `;
 
-const { values: opts, positionals } = parseArgs({
+const { values: o, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     input: { type: 'string', short: 'i' },
     output: { type: 'string', short: 'o' },
+    mode: { type: 'string', short: 'm' },
+    recipient: { type: 'string', short: 'r', multiple: true },
+    sign: { type: 'string' },
+    protein: { type: 'string', short: 'p' },
     fasta: { type: 'boolean', short: 'f' },
+    csv: { type: 'boolean' },
     watermark: { type: 'string', short: 'w' },
     ecc: { type: 'string' },
     iterations: { type: 'string' },
     pad: { type: 'string' },
+    redundancy: { type: 'string' },
     count: { type: 'string' },
+    identity: { type: 'string' },
     key: { type: 'string' },
     'key-file': { type: 'string' },
+    coverage: { type: 'string' },
+    sub: { type: 'string' },
+    ins: { type: 'string' },
+    del: { type: 'string' },
+    dropout: { type: 'string' },
+    seed: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   },
 });
-
 const [command, ...rest] = positionals;
 
 function fail(msg) {
   process.stderr.write(`genome-cipher: ${msg}\n`);
   process.exit(1);
 }
+const say = (msg) => process.stderr.write(msg + '\n');
 
 async function readStdin() {
   if (process.stdin.isTTY) return null;
@@ -72,102 +100,180 @@ function promptHidden(question) {
     rl._writeToOutput = (s) => {
       if (s.includes(question)) process.stderr.write(s);
     };
-    rl.question(question, (answer) => {
+    rl.question(question, (a) => {
       rl.close();
       process.stderr.write('\n');
-      resolve(answer);
+      resolve(a);
     });
   });
 }
 
 async function passphrase(confirm) {
-  if (opts['key-file']) return readFileSync(opts['key-file'], 'utf8').replace(/\r?\n$/, '');
+  if (o['key-file']) return readFileSync(o['key-file'], 'utf8').replace(/\r?\n$/, '');
   if (process.env.GENOME_CIPHER_KEY) return process.env.GENOME_CIPHER_KEY;
-  if (opts.key) return opts.key;
+  if (o.key) return o.key;
   if (!process.stdin.isTTY) fail('no passphrase: use --key-file, GENOME_CIPHER_KEY or --key when piping input');
   const p = await promptHidden('Passphrase: ');
   if (confirm && (await promptHidden('Repeat passphrase: ')) !== p) fail('passphrases do not match');
   return p;
 }
 
-function int(name, value) {
-  if (value === undefined) return undefined;
-  const n = Number(value);
-  if (!Number.isInteger(n)) fail(`--${name} must be a whole number`);
+const num = (name, v, int = true) => {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isFinite(n) || (int && !Number.isInteger(n))) fail(`--${name} must be a ${int ? 'whole ' : ''}number`);
   return n;
-}
+};
 
 function emit(text) {
-  if (opts.output) writeFileSync(opts.output, text);
-  else process.stdout.write(text.endsWith('\n') ? text : text + '\n');
+  if (o.output) {
+    writeFileSync(o.output, text);
+    say(`Wrote ${o.output}`);
+  } else process.stdout.write(text.endsWith('\n') ? text : text + '\n');
 }
 
-async function readSequence() {
-  if (opts.input) return readFileSync(opts.input, 'utf8');
+async function readText() {
+  if (o.input) return readFileSync(o.input, 'utf8');
   if (rest.length) return rest.join(' ');
   const s = await readStdin();
-  if (!s) fail('no sequence given: use -i <file> or pipe it in');
+  if (!s) fail('nothing given: use -i <file> or pipe it in');
   return s.toString('utf8');
 }
 
-async function main() {
-  if (opts.help || !command) return process.stdout.write(HELP);
-
-  if (command === 'encode') {
+const commands = {
+  async encode() {
+    const mode = o.mode || 'gene';
     let input;
     let filename;
-    if (opts.input) {
-      input = new Uint8Array(readFileSync(opts.input));
-      filename = basename(opts.input);
-    } else if (rest.length) {
-      input = rest.join(' ');
-    } else {
+    if (o.input) {
+      input = new Uint8Array(readFileSync(o.input));
+      filename = basename(o.input);
+      if (mode === 'glow') input = Buffer.from(input).toString('utf8');
+    } else if (rest.length) input = rest.join(' ');
+    else {
       const s = await readStdin();
       if (!s) fail('nothing to encode: give text, -i <file>, or pipe data in');
       input = s.toString('utf8');
     }
-    const key = await passphrase(true);
-    const seq = await gc.encode(input, key, {
-      format: opts.fasta ? 'fasta' : 'raw',
-      watermark: opts.watermark || '',
-      ecc: int('ecc', opts.ecc) ?? gc.DEFAULTS.ecc,
-      iterations: int('iterations', opts.iterations) ?? gc.DEFAULTS.iterations,
-      pad: int('pad', opts.pad) ?? gc.DEFAULTS.pad,
-      filename,
-    });
-    emit(seq);
-    if (opts.output) process.stderr.write(`Wrote ${opts.output}\n`);
-    return;
-  }
+    const opts = {
+      mode,
+      format: mode === 'pool' ? (o.csv ? 'csv' : 'fasta') : o.fasta ? 'fasta' : 'raw',
+      watermark: o.watermark || '',
+      ecc: num('ecc', o.ecc),
+      iterations: num('iterations', o.iterations),
+      pad: num('pad', o.pad),
+      redundancy: num('redundancy', o.redundancy, false),
+      protein: o.protein,
+      filename: mode === 'glow' ? undefined : filename,
+    };
+    for (const k of Object.keys(opts)) if (opts[k] === undefined) delete opts[k];
+    if (o.sign) opts.signWith = readFileSync(o.sign, 'utf8');
+    let key = null;
+    if (o.recipient?.length) opts.recipients = o.recipient;
+    else key = await passphrase(true);
+    const r = await gc.encodeDetailed(input, key, opts);
+    emit(r.sequence);
+    if (mode === 'pool') say(`${r.stats.oligos} oligos × ${r.stats.oligoLength} nt (${r.stats.totalBases.toLocaleString()} bases, ${r.stats.bitsPerBase.toFixed(2)} bits/base)`);
+  },
 
-  if (command === 'decode') {
-    const seq = await readSequence();
-    const key = await passphrase(false);
-    const r = await gc.decodeDetailed(seq, key);
-    const fixed = r.corrected.header + r.corrected.body;
-    if (fixed) process.stderr.write(`Repaired ${fixed} damaged byte(s).\n`);
-    if (r.kind === 'text' && !opts.output) return process.stdout.write(r.text + '\n');
-    const out = opts.output || (r.filename ? basename(r.filename) : null);
+  async decode() {
+    const text = await readText();
+    const mode = gc.detectMode(text);
+    if (!mode) fail('this does not look like Genome Cipher output');
+    let creds;
+    if (o.identity) creds = { identity: readFileSync(o.identity, 'utf8') };
+    else {
+      const info = mode === 'gene' ? gc.inspect(text) : {};
+      if (info.encryption === 'recipients') fail(`this message is encrypted to ${info.recipients} public key(s); pass --identity <your key file>`);
+      creds = { passphrase: await passphrase(false) };
+    }
+    if (o.iterations) creds.iterations = num('iterations', o.iterations);
+    let r;
+    try {
+      r = await gc.decodeDetailed(text, creds);
+    } catch (e) {
+      if (e.code === 'NEEDS_IDENTITY') fail(`${e.message} Use --identity <file>.`);
+      if (e.report) say(JSON.stringify(e.report));
+      throw e;
+    }
+    if (r.corrected) {
+      const fixed = r.corrected.header + r.corrected.body;
+      if (fixed) say(`Repaired ${fixed} damaged byte(s).`);
+    }
+    if (r.report) say(`Reads: ${r.report.reads} (${r.report.usable} usable, ${r.report.recoveredByConsensus} rescued by consensus) → ${r.report.uniqueOligos} distinct oligos`);
+    if (r.signature) say(`${r.signature.valid ? 'Valid' : 'INVALID'} signature from ${r.signature.fingerprint}\n  ${r.signature.publicKey}`);
+    if (r.watermark) say(`Watermark: ${r.watermark}`);
+    if (r.kind === 'text' && !o.output) return process.stdout.write(r.text + '\n');
+    const out = o.output || (r.filename ? basename(r.filename) : null);
     if (!out) return process.stdout.write(Buffer.from(r.bytes));
-    if (!opts.output && existsSync(out)) fail(`${out} already exists; choose a path with -o`);
+    if (!o.output && existsSync(out)) fail(`${out} already exists; choose a path with -o`);
     writeFileSync(out, r.bytes);
-    process.stderr.write(`Wrote ${out}\n`);
-    return;
-  }
+    say(`Wrote ${out}`);
+  },
 
-  if (command === 'inspect') {
-    const info = gc.inspect(await readSequence());
-    return process.stdout.write(JSON.stringify(info, null, 2) + '\n');
-  }
+  async keygen() {
+    if (!o.output) fail('keygen needs -o <file> for the secret key');
+    if (existsSync(o.output)) fail(`${o.output} already exists`);
+    const id = await gc.generateIdentity();
+    writeFileSync(o.output, `# Genome Cipher secret key. Keep this private.\n# public: ${id.publicKey}\n# fingerprint: ${id.fingerprint}\n${id.secret}\n`, { mode: 0o600 });
+    say(`Secret key written to ${o.output}. Fingerprint ${id.fingerprint}`);
+    process.stdout.write(id.publicKey + '\n');
+  },
 
-  if (command === 'mutate') {
-    const count = int('count', opts.count);
+  async pubkey() {
+    if (!o.identity) fail('pubkey needs --identity <file>');
+    process.stdout.write((await gc.publicKeyOf(readFileSync(o.identity, 'utf8'))) + '\n');
+  },
+
+  async inspect() {
+    process.stdout.write(JSON.stringify(gc.inspect(await readText()), null, 2) + '\n');
+  },
+
+  async check() {
+    const text = await readText();
+    const recs = gc.parseRecords(text);
+    const reports = recs.map((r) => gc.checkSynthesis(r));
+    const bad = reports.filter((r) => !r.ok);
+    if (recs.length === 1) process.stdout.write(JSON.stringify(reports[0], null, 2) + '\n');
+    else {
+      process.stdout.write(`${recs.length} sequences, ${bad.length} with issues\n`);
+      bad.slice(0, 20).forEach((r, i) => process.stdout.write(`  #${recs.indexOf(recs[reports.indexOf(r)]) + 1}: ${r.issues.join('; ')}\n`));
+    }
+  },
+
+  async capacity() {
+    process.stdout.write(JSON.stringify(gc.glowCapacity(rest[0] || o.protein || 'EGFP'), null, 2) + '\n');
+  },
+
+  async mutate() {
+    const count = num('count', o.count);
     if (count === undefined) fail('mutate needs --count <n>');
-    const { sequence } = gc.mutate(await readSequence(), { count });
-    return emit(opts.fasta ? gc.toFasta(sequence) : sequence);
-  }
+    const { sequence } = gc.mutate(await readText(), { count });
+    emit(o.fasta ? gc.toFasta(sequence) : sequence);
+  },
 
-  fail(`unknown command "${command}". Run genome-cipher --help`);
+  async simulate() {
+    const oligos = gc.parseRecords(await readText());
+    const sim = gc.simulateSequencing(oligos, {
+      coverage: num('coverage', o.coverage, false),
+      substitution: num('sub', o.sub, false),
+      insertion: num('ins', o.ins, false),
+      deletion: num('del', o.del, false),
+      dropout: num('dropout', o.dropout, false),
+      seed: num('seed', o.seed),
+      ...{},
+    });
+    for (const k of Object.keys(sim.stats.config)) if (sim.stats.config[k] === undefined) delete sim.stats.config[k];
+    say(`${sim.stats.reads} reads from ${sim.stats.oligos} oligos; ${sim.stats.oligosNeverRead} never read; ${sim.stats.errorsIntroduced} errors introduced`);
+    emit(sim.fastq);
+  },
+};
+
+async function main() {
+  if (o.help || !command) return process.stdout.write(HELP);
+  const fn = commands[command];
+  if (!fn) fail(`unknown command "${command}". Run genome-cipher --help`);
+  await fn();
 }
 
 main().catch((e) => fail(e.message));

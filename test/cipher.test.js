@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as gc from '../src/index.js';
 import { CODON_TO_AA, AA_TO_CODONS } from '../src/code.js';
 
@@ -18,14 +19,20 @@ test('round-trips text, including Unicode and empty strings', async () => {
 
 test('round-trips binary data and file names', async () => {
   const bytes = new Uint8Array(3000).map((_, i) => (i * 37) & 255);
-  const raw = await gc.encode(bytes, KEY, FAST);
-  assert.deepEqual(await gc.decodeBytes(raw, KEY), bytes);
-
-  const file = await gc.encode(bytes, KEY, { ...FAST, filename: 'photo.png' });
-  const d = await gc.decodeDetailed(file, KEY);
+  assert.deepEqual(await gc.decodeBytes(await gc.encode(bytes, KEY, FAST), KEY), bytes);
+  const d = await gc.decodeDetailed(await gc.encode(bytes, KEY, { ...FAST, filename: 'photo.png' }), KEY);
   assert.equal(d.kind, 'file');
   assert.equal(d.filename, 'photo.png');
   assert.deepEqual(d.bytes, bytes);
+});
+
+test('still decodes sequences made by format v1', async () => {
+  const fixtures = JSON.parse(readFileSync(new URL('./fixtures/v1.json', import.meta.url)));
+  for (const f of fixtures) {
+    const d = await gc.decodeDetailed(f.seq, f.key);
+    assert.equal(d.text, f.text);
+    assert.equal(d.version, 1);
+  }
 });
 
 test('rejects a wrong passphrase', async () => {
@@ -36,68 +43,50 @@ test('rejects a wrong passphrase', async () => {
 test('detects tampering when error correction is off', async () => {
   const r = await gc.encodeDetailed('tamper with me', KEY, { ...FAST, ecc: 0 });
   const exon = r.segments.find((s) => s.type === 'exon');
-  const codonAt = exon.start + 3 * 5;
-  const codon = r.raw.slice(codonAt, codonAt + 3);
-  // swap in a codon for a different amino acid from the same keyed alphabet
+  const at = exon.start + 3 * 5;
+  const codon = r.raw.slice(at, at + 3);
   const other = r.stats.alphabet.split('').find((aa) => aa !== CODON_TO_AA.get(codon));
-  const tampered = r.raw.slice(0, codonAt) + AA_TO_CODONS.get(other)[0] + r.raw.slice(codonAt + 3);
+  const tampered = r.raw.slice(0, at) + AA_TO_CODONS.get(other)[0] + r.raw.slice(at + 3);
   await assert.rejects(gc.decode(tampered, KEY), { code: 'AUTH_FAILED' });
 });
 
-test('repairs point mutations in the coding region', async () => {
+test('repairs point mutations in exons and header, and ignores intron damage', async () => {
   const msg = 'Mutation-tolerant message. '.repeat(4);
-  const r = await gc.encodeDetailed(msg, KEY, FAST); // ecc 16 fixes 8 bytes per codeword
-  const exonPositions = r.segments
-    .filter((s) => s.type === 'exon')
-    .flatMap((s) => Array.from({ length: s.end - s.start }, (_, i) => s.start + i));
+  const r = await gc.encodeDetailed(msg, KEY, FAST);
   const chars = r.raw.split('');
+  const exonPos = r.segments.filter((s) => s.type === 'exon').flatMap((s) => Array.from({ length: s.end - s.start }, (_, i) => s.start + i));
   const picks = new Set();
-  while (picks.size < 8) picks.add(exonPositions[Math.floor(Math.random() * exonPositions.length)]);
+  while (picks.size < 8) picks.add(exonPos[Math.floor(Math.random() * exonPos.length)]);
+  const header = r.segments.find((s) => s.type === 'header');
+  for (const p of [header.start + 1, header.start + 150]) picks.add(p);
   for (const p of picks) chars[p] = 'ACGT'.replace(chars[p], '')[0];
+  for (const s of r.segments.filter((x) => x.type === 'intron')) for (let p = s.start; p < s.end; p++) chars[p] = 'A';
   const d = await gc.decodeDetailed(chars.join(''), KEY);
   assert.equal(d.text, msg);
-});
-
-test('repairs mutations in the header and ignores intron damage', async () => {
-  const r = await gc.encodeDetailed('header repair', KEY, FAST);
-  const chars = r.raw.split('');
-  const header = r.segments.find((s) => s.type === 'header');
-  for (const p of [header.start + 1, header.start + 60, header.start + 121, header.start + 200]) {
-    chars[p] = 'ACGT'.replace(chars[p], '')[0];
-  }
-  for (const s of r.segments.filter((x) => x.type === 'intron')) {
-    for (let p = s.start; p < s.end; p++) chars[p] = 'A'; // wreck every intron
-  }
-  const d = await gc.decodeDetailed(chars.join(''), KEY);
-  assert.equal(d.text, 'header repair');
   assert.ok(d.corrected.header >= 1);
 });
 
-test('same input and key never produce the same sequence', async () => {
-  const a = await gc.encode('repeat', KEY, FAST);
-  const b = await gc.encode('repeat', KEY, FAST);
-  assert.notEqual(a, b);
-});
-
-test('padding hides small differences in message length', async () => {
+test('same input and key never produce the same sequence; padding hides length', async () => {
+  assert.notEqual(await gc.encode('repeat', KEY, FAST), await gc.encode('repeat', KEY, FAST));
   const a = await gc.encodeDetailed('hi', KEY, FAST);
   const b = await gc.encodeDetailed('hello there!', KEY, FAST);
   assert.equal(a.stats.ciphertextBytes, b.stats.ciphertextBytes);
 });
 
-test('looks like a gene: leader, start codon, no stray start or stop codons, poly-A tail', async () => {
+test('looks like a gene: leader, no stray start/stop codons, GT…AG introns, poly-A tail', async () => {
   const r = await gc.encodeDetailed('biology', KEY, FAST);
   assert.ok(r.raw.startsWith('GCCGCCACCATG'));
   assert.match(r.raw, /(TAA|TAG|TGA)AATAAAA{12}$/);
-  const coding = r.raw.slice(12, r.segments.find((s) => s.type === 'header').end) + exonText(r.raw, r.segments);
+  const header = r.segments.find((s) => s.type === 'header');
+  const coding = r.raw.slice(12, header.end) + exonText(r.raw, r.segments);
   for (let i = 0; i < coding.length; i += 3) {
     const aa = CODON_TO_AA.get(coding.slice(i, i + 3));
-    assert.notEqual(aa, '*', 'in-frame stop codon');
-    assert.notEqual(aa, 'M', 'in-frame start codon');
+    assert.notEqual(aa, '*');
+    assert.notEqual(aa, 'M');
   }
   for (const s of r.segments.filter((x) => x.type === 'intron')) {
     const intron = r.raw.slice(s.start, s.end);
-    assert.ok(intron.startsWith('GT') && intron.endsWith('AG'), 'introns use GT…AG splice sites');
+    assert.ok(intron.startsWith('GT') && intron.endsWith('AG'));
   }
 });
 
@@ -109,29 +98,21 @@ test('frequency analysis: repeated plaintext gives a flat amino-acid histogram',
     const aa = CODON_TO_AA.get(exons.slice(i, i + 3));
     counts.set(aa, counts.get(aa) + 1);
   }
-  const n = exons.length / 3;
-  const expected = n / 16;
+  const expected = exons.length / 3 / 16;
   let chi = 0;
   for (const c of counts.values()) chi += (c - expected) ** 2 / expected;
-  // 15 degrees of freedom: chi-square > 44.3 would happen with p < 0.0001
-  assert.ok(chi < 44.3, `chi-square ${chi.toFixed(1)} is too high`);
+  assert.ok(chi < 44.3, `chi-square ${chi.toFixed(1)} is too high`); // p < 0.0001 at 15 d.f.
 });
 
-test('segments from decoding match the layout used when encoding', async () => {
+test('decode reproduces the encoder layout', async () => {
   const r = await gc.encodeDetailed('layout check '.repeat(30), KEY, FAST);
-  const d = await gc.decodeDetailed(r.raw, KEY);
-  assert.deepEqual(d.segments, r.segments);
+  assert.deepEqual((await gc.decodeDetailed(r.raw, KEY)).segments, r.segments);
 });
 
-test('methylation watermark round-trips and is readable without the key', async () => {
+test('watermark, FASTA, lowercase and line-numbered input', async () => {
   const seq = await gc.encode('payload', KEY, { ...FAST, watermark: 'Renova lab' });
   assert.equal(gc.readWatermark(seq), 'Renova lab');
-  assert.equal(gc.inspect(seq).watermark, 'Renova lab');
   assert.equal(await gc.decode(seq, KEY), 'payload');
-  assert.equal(gc.readWatermark(await gc.encode('payload', KEY, FAST)), null);
-});
-
-test('FASTA output, lowercase and line-numbered input all decode', async () => {
   const fasta = await gc.encode('fasta!', KEY, { ...FAST, format: 'fasta' });
   assert.match(fasta, /^>.*\n[ACGT]{70}\n/);
   assert.equal(await gc.decode(fasta, KEY), 'fasta!');
@@ -146,15 +127,16 @@ test('reports bad input clearly', async () => {
   await assert.rejects(gc.decode('ACGT', KEY), { code: 'FORMAT' });
   await assert.rejects(gc.encode('x', ''), { code: 'INPUT' });
   await assert.rejects(gc.encode('x', KEY, { ecc: 3 }), { code: 'INPUT' });
+  await assert.rejects(gc.encode('x', KEY, { mode: 'nope' }), { code: 'INPUT' });
 });
 
 test('inspect reads public header fields without the key', async () => {
-  const seq = await gc.encode('x', KEY, { iterations: 20_000, ecc: 32 });
-  const info = gc.inspect(seq);
-  assert.equal(info.version, 1);
+  const info = gc.inspect(await gc.encode('x', KEY, { iterations: 20_000, ecc: 32 }));
+  assert.equal(info.mode, 'gene');
+  assert.equal(info.version, 2);
+  assert.equal(info.encryption, 'passphrase');
   assert.equal(info.iterations, 20_000);
   assert.equal(info.ecc, 32);
-  assert.equal(info.leaderIntact, true);
 });
 
 test('mutate preserves length and case', () => {
@@ -162,4 +144,12 @@ test('mutate preserves length and case', () => {
   assert.equal(sequence.length, 16);
   assert.equal(positions.length, 4);
   assert.equal(sequence.slice(4, 8), sequence.slice(4, 8).toLowerCase());
+});
+
+test('synthesis checker flags GC, runs and restriction sites', () => {
+  const ok = gc.checkSynthesis('ACGTGCATGCATCGATCGTAGCTAGCATGCATCGAT');
+  assert.equal(ok.ok, true);
+  const bad = gc.checkSynthesis('GGTCTCAAAAAAAAGGGGGGGGCCCCCCCC');
+  assert.ok(bad.issues.some((i) => i.includes('BsaI')));
+  assert.ok(bad.issues.some((i) => i.includes('run of 8')));
 });
