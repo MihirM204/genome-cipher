@@ -11,7 +11,7 @@ import { encodeGene, decodeGene, inspectGene, isGene, GENE_DEFAULTS } from './ge
 import { hideInGene, revealFromGene, glowCapacity, translate, resolveProtein } from './glow.js';
 import { encodePool, decodePool, simulateSequencing, looksLikePool, parseRead, POOL, OLIGO_LENGTH } from './pool.js';
 import { cleanSequence, gcContent, readWatermark, parseRecords } from './sequence.js';
-import { credsFrom } from './envelope.js';
+import { credsFrom, createQuorum } from './envelope.js';
 import { GenomeCipherError } from './errors.js';
 import { PROTEINS } from './proteins.js';
 
@@ -19,6 +19,8 @@ export { GenomeCipherError } from './errors.js';
 export { CODON_TO_AA, AA_TO_CODONS } from './code.js';
 export { PROTEINS } from './proteins.js';
 export { generateIdentity, parseIdentity, parsePublicKey, publicKeyOf } from './keys.js';
+export { parseShare, createQuorum, parseExpiry } from './envelope.js';
+export { fingerprintGlyph, fingerprintArt, glyphPath } from './glyph.js';
 export {
   toFasta,
   readWatermark,
@@ -54,12 +56,24 @@ function encodeOptions(key, options) {
 export async function encodeDetailed(input, key, options = {}) {
   const o = encodeOptions(key, options);
   const mode = o.mode || 'gene';
-  if (mode === 'gene') return encodeGene(input, o);
+  let shares;
+  if (o.quorum) {
+    if (o.recipients?.length || o.passphrase) {
+      throw new GenomeCipherError('INPUT', 'Use a quorum, recipients or a passphrase, not more than one.');
+    }
+    if (mode === 'glow') throw new GenomeCipherError('INPUT', 'Glow mode supports passphrases only.');
+    const q = await createQuorum(o.quorum.threshold, o.quorum.shares);
+    o.quorum = q.quorum;
+    shares = q.shares;
+  }
+  const withShares = (r) => (shares ? { ...r, shares } : r);
+  if (mode === 'gene') return withShares(await encodeGene(input, o));
   if (mode === 'pool') {
     const r = await encodePool(input, o);
-    return { ...r, sequence: o.format === 'csv' ? r.csv : r.fasta };
+    return withShares({ ...r, sequence: o.format === 'csv' ? r.csv : r.fasta });
   }
   if (mode === 'glow') {
+    if (o.expires) throw new GenomeCipherError('INPUT', 'Glow mode cannot carry an expiry date (it does not fit in one protein).');
     if (o.recipients?.length) throw new GenomeCipherError('INPUT', 'Glow mode supports passphrases only (public keys do not fit in one protein).');
     if (o.signWith) throw new GenomeCipherError('INPUT', 'Glow mode cannot carry a signature (it does not fit in one protein).');
     const g = { protein: o.protein, kdf: o.kdf, scryptLogN: o.scryptLogN, iterations: o.iterations };
@@ -70,8 +84,11 @@ export async function encodeDetailed(input, key, options = {}) {
   throw new GenomeCipherError('INPUT', `Unknown mode "${mode}". Use gene, glow or pool.`);
 }
 
-/** Encode and return just the output text. */
+/** Encode and return just the output text. (For a quorum, use encodeDetailed to get the shares.) */
 export async function encode(input, key, options = {}) {
+  if (options?.quorum || key?.quorum) {
+    throw new GenomeCipherError('INPUT', 'Quorum encoding returns shares too: use encodeDetailed() and keep result.shares.');
+  }
   return (await encodeDetailed(input, key, options)).sequence;
 }
 
@@ -95,7 +112,19 @@ export function detectMode(text) {
  * identity (GC-SECRET-1-…), or {passphrase, identity, iterations, mode}.
  */
 export async function decodeDetailed(text, key) {
-  const creds = credsFrom(key);
+  const creds = { ...credsFrom(key) };
+  const r = await decodeAny(text, creds);
+  if (creds.quorumReport) r.quorum = creds.quorumReport;
+  if (r.expired && !creds.allowExpired) {
+    throw Object.assign(
+      new GenomeCipherError('EXPIRED', `This message expired on ${r.expiresAt}. Pass allowExpired to read it anyway.`),
+      { expiresAt: r.expiresAt }
+    );
+  }
+  return r;
+}
+
+async function decodeAny(text, creds) {
   const mode = creds.mode || detectMode(text);
   if (mode === 'pool') return decodePool(text, creds);
   if (mode === 'gene') return decodeGene(text, creds);
@@ -125,7 +154,13 @@ export function inspect(text) {
   }
   const raw = cleanSequence(text);
   const info = { mode, bases: raw.length, gcContent: gcContent(raw), watermark: readWatermark(raw) };
-  if (mode === 'gene') Object.assign(info, inspectGene(raw));
+  if (mode === 'gene') {
+    Object.assign(info, inspectGene(raw));
+    if (info.encryption === 'quorum') {
+      delete info.kdf;
+      delete info.iterations;
+    }
+  }
   if (mode === 'glow') {
     const protein = translate(raw);
     const known = Object.values(PROTEINS).find((p) => p.sequence === protein);

@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 
 from .core import (
+    Credentials, create_quorum, parse_share, parse_expiry,
     GenomeCipherError, generate_identity, parse_identity, parse_public_key, public_key_of, clean_sequence,
     read_watermark, to_fasta, parse_records, gc_content, reverse_complement, CODON_TO_AA, AA_TO_CODONS,
 )
@@ -19,11 +20,21 @@ from .gene import encode_gene, decode_gene, inspect_gene, is_gene
 from .glow import hide_in_gene, reveal_from_gene, glow_capacity, translate, PROTEINS
 from .pool import encode_pool, decode_pool, pool_fasta, parse_read, looks_like_pool, prng, degree_cdf, neighbors
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
+
+
+def encode_quorum(data, threshold: int, shares: int, *, mode="gene", **opts):
+    """Encrypt so that any `threshold` of `shares` holders can open it. Returns (sequence, share_strings)."""
+    if mode == "glow":
+        raise GenomeCipherError("INPUT", "Glow mode supports passphrases only.")
+    quorum, share_strings = create_quorum(threshold, shares)
+    return encode(data, None, mode=mode, quorum=quorum, **opts), share_strings
 
 
 def encode(data, passphrase=None, *, mode="gene", recipients=None, sign_with=None, **opts) -> str:
     """Encode text or bytes. mode: 'gene' (default), 'glow' or 'pool' (returns FASTA)."""
+    if mode == "glow" and opts.get("expires"):
+        raise GenomeCipherError("INPUT", "Glow mode cannot carry an expiry date.")
     if mode == "gene":
         return encode_gene(data, passphrase, recipients=recipients, sign_with=sign_with, **opts)
     if mode == "pool":
@@ -52,23 +63,36 @@ def detect_mode(text: str):
     return None
 
 
-def _creds(key, identity):
+def _creds(key, identity, shares):
     if isinstance(key, str) and "GC-SECRET-1-" in key:
-        return None, key
-    return key, identity
+        return Credentials(identity=key, shares=shares)
+    if isinstance(key, str) and key.strip().startswith("gcshare1"):
+        return Credentials(shares=key.split())
+    if isinstance(key, (list, tuple)):
+        return Credentials(shares=key)
+    return Credentials(passphrase=key, identity=identity, shares=shares)
 
 
-def decode_detailed(text: str, key=None, *, identity=None, iterations=None, scrypt_log_n=None, kdf=None, mode=None) -> dict:
-    """`key` is a passphrase or a secret identity (GC-SECRET-1-…)."""
-    passphrase, identity = _creds(key, identity)
+def decode_detailed(text: str, key=None, *, identity=None, shares=None, iterations=None, scrypt_log_n=None, kdf=None,
+                    mode=None, allow_expired=False) -> dict:
+    """`key` is a passphrase, a secret identity (GC-SECRET-1-…), or a list of gcshare1… shares."""
+    creds = _creds(key, identity, shares)
     mode = mode or detect_mode(text)
     if mode == "pool":
-        return decode_pool(text, passphrase, identity)
-    if mode == "gene":
-        return decode_gene(text, passphrase, identity)
-    if mode == "glow":
+        r = decode_pool(text, creds)
+    elif mode == "gene":
+        r = decode_gene(text, creds)
+    elif mode == "glow":
         g = {k: v for k, v in {"iterations": iterations, "scrypt_log_n": scrypt_log_n, "kdf": kdf}.items() if v}
-        return reveal_from_gene(text, passphrase, **g)
+        return reveal_from_gene(text, creds.passphrase, **g)
+    else:
+        r = None
+    if r is not None:
+        if creds.quorum_report:
+            r["quorum"] = creds.quorum_report
+        if r.get("expired") and not allow_expired:
+            raise GenomeCipherError("EXPIRED", f"This message expired on {r['expiresAt']}. Pass allow_expired=True to read it anyway.")
+        return r
     raise GenomeCipherError("FORMAT", "This does not look like Genome Cipher output (gene, glowing gene or oligo pool).")
 
 
@@ -101,5 +125,5 @@ __all__ = [
     "encode", "decode", "decode_detailed", "decode_bytes", "inspect", "detect_mode", "generate_identity",
     "parse_identity", "parse_public_key", "public_key_of", "hide_in_gene", "reveal_from_gene", "glow_capacity",
     "translate", "encode_pool", "decode_pool", "pool_fasta", "to_fasta", "read_watermark", "reverse_complement",
-    "GenomeCipherError", "PROTEINS", "CODON_TO_AA", "AA_TO_CODONS", "prng", "degree_cdf", "neighbors",
+    "GenomeCipherError", "PROTEINS", "encode_quorum", "parse_share", "Credentials", "CODON_TO_AA", "AA_TO_CODONS", "prng", "degree_cdf", "neighbors",
 ]

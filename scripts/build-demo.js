@@ -20,7 +20,7 @@ const lib = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
 
 const template = readFileSync(join(root, 'demo/template.html'), 'utf8');
 if (!template.includes('<!--BUNDLE-->')) throw new Error('template is missing <!--BUNDLE-->');
-const html = template.replace('<!--BUNDLE-->', () => `<script>${lib}</script>`);
+const html = template.replace('<!--BUNDLE-->', () => `<script id="gc-lib">${lib}</script>`);
 
 mkdirSync(join(root, 'docs'), { recursive: true });
 writeFileSync(join(root, 'docs/index.html'), html);

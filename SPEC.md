@@ -2,7 +2,7 @@
 
 This document defines every byte and base that Genome Cipher writes, so independent implementations can interoperate. The JavaScript library (`src/`) and the Python port (`python/`) both follow it, and the cross-language tests check that they agree.
 
-Version 2 adds public-key encryption, signatures and two new ways to write data as DNA. Revision 2.1 adds scrypt, compression, decoy recipient stanzas and masked pool droplets. All of these are marked **(2.1)**; readers must accept both the 2.1 and earlier encodings. Readers must also still accept version 1 genes (see [Version 1](#version-1-read-only)). Decryption test vectors are in `test/vectors/`.
+Version 2 adds public-key encryption, signatures and two new ways to write data as DNA. Revision 2.1 adds scrypt, compression, decoy recipient stanzas and masked pool droplets, marked **(2.1)**. Revision 2.2 adds quorum (k-of-n) encryption and expiry dates, marked **(2.2)**. In both cases readers must accept both the 2.1 and earlier encodings. Readers must also still accept version 1 genes (see [Version 1](#version-1-read-only)). Decryption test vectors are in `test/vectors/`.
 
 ## Contents
 
@@ -50,8 +50,8 @@ The header is public. It is also the AES-GCM associated data, so any change to i
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | version = `2` |
-| 1 | 1 | mode: `1` = passphrase with PBKDF2, `2` = recipients, `3` = passphrase with scrypt **(2.1)** |
-| 2 | 1 | mode 1: PBKDF2 iterations ÷ 10,000 (1–255). Mode 3: scrypt cost log₂N (10–20). Otherwise `0` |
+| 1 | 1 | mode: `1` = passphrase with PBKDF2, `2` = recipients, `3` = passphrase with scrypt **(2.1)**, `4` = quorum **(2.2)** |
+| 2 | 1 | mode 1: PBKDF2 iterations ÷ 10,000 (1–255). Mode 3: scrypt cost log₂N (10–20). Mode 4: threshold `k` (2–255). Otherwise `0` |
 | 3 | 1 | mode 2: stanza count `n` (1–32), including decoys. Otherwise `0` |
 | 4 | 16 | salt |
 | 20 | 12 | AES-GCM nonce |
@@ -92,6 +92,28 @@ stanza    = eph.public (32) || AES-256-GCM(kek, nonce = 0¹², aad = header[0..3
 
 A reader tries each stanza with its own X25519 key and uses the first one that authenticates. Stanzas do not name their recipient.
 
+**Quorum mode (mode 4) (2.2).** The writer picks a random 32-byte `fileKey` and derives keys exactly as in recipients mode:
+
+```
+bits = HKDF-SHA256(ikm = fileKey, salt = salt, info = "genome-cipher/v2/keys", 64 bytes)
+```
+
+It then splits `fileKey` with Shamir secret sharing over GF(2⁸): AES polynomial `0x11b`, generator `3`. For each byte, it uses a random polynomial of degree `k − 1` whose constant term is that byte, evaluated at x = 1…n. Any `k` shares rebuild `fileKey` by Lagrange interpolation at 0; `k − 1` shares reveal nothing. The header holds only `k`; shares are delivered out of band.
+
+A share is the string `gcshare1` + base64url of 51 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | message id: `salt[0..8)` from the header, so shares can't be mixed between messages |
+| 8 | 1 | x (1–255) |
+| 9 | 1 | threshold `k` |
+| 10 | 1 | total `n` |
+| 11 | 32 | y: the share of `fileKey` |
+| 43 | 4 | check: SHA-256("genome-cipher/v2/quorum-check" ‖ fileKey)[0..4) |
+| 47 | 4 | SHA-256(bytes 0..47)[0..4), a typo-catching checksum |
+
+Readers reject shares whose message id differs from the header's. They take the check value most shares agree on, then try `k`-subsets of the distinct shares (at most 5,000) until one rebuilds a key with that check value. A share that disagrees with the recovered key is reported as bad. The check value tells holders nothing useful: it is 32 bits of a hash of a random 256-bit key.
+
 **Decoys (2.1).** By default, writers round the stanza count up to the next power of two by adding 80-byte stanzas of random bytes, and shuffle the order. Decoys are indistinguishable from real stanzas, so the header shows only an upper bound on the number of recipients. Readers need no special handling: decoys never authenticate.
 
 Then `aesKey = bits[0..32)` and `structKey = bits[32..64)`. The structure key drives gene-mode layout only.
@@ -103,15 +125,16 @@ The frame is the plaintext inside the encryption.
 | Field | Size |
 |---|---|
 | kind: `0` bytes, `1` UTF-8 text, `2` file | 1 |
-| flags: bit 0 = signed; bit 1 = data is raw-DEFLATE compressed **(2.1)** | 1 |
+| flags: bit 0 = signed; bit 1 = data is raw-DEFLATE compressed **(2.1)**; bit 2 = has expiry **(2.2)** | 1 |
 | data length `len` | 4 |
 | file name length `m` | 1 |
 | file name, UTF-8 | m |
+| expiry: seconds since 1970, unsigned (only if flag bit 2) **(2.2)** | 8 |
 | data | len |
 | signature block (if signed) | 128 |
 | random padding, up to a multiple of `pad` bytes (default 64) | … |
 
-Call the first `7 + m + len` bytes the frame **body**. The signature block is:
+Call the first `7 + m + (8 if expiring) + len` bytes the frame **body**. The signature block is:
 
 ```
 signer X25519 public (32) || signer Ed25519 public (32) ||
@@ -119,6 +142,8 @@ Ed25519-Sign("genome-cipher/v2/sig" || header || body) (64)
 ```
 
 Readers report the signer's public key and whether the signature is valid. Deciding whether to trust that key is up to the reader.
+
+**Expiry (2.2).** The expiry sits inside the encryption and, when signed, under the signature, so only key holders can see or change it. Readers report it and, by default, refuse to return the content of an expired message unless the caller explicitly allows it. This is advisory: anyone who holds the key can ignore it, and it does not delete anything.
 
 **Compression (2.1).** Writers may compress the data with raw DEFLATE (RFC 1951) when it is at least 64 bytes and compression makes it smaller. They then set flag bit 1, and `len` is the compressed length. The signature covers the body as stored, compressed or not. Readers must refuse to expand compressed data beyond 256 MB.
 
@@ -284,6 +309,7 @@ The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The
 
 - **Reading without the key:** AES-256-GCM, with memory-hard scrypt (128 MB by default) or X25519 key agreement.
 - **Learning the exact number of recipients:** decoy stanzas round it up to a power of two.
+- **One person acting alone** (quorum mode): fewer than `k` shares reveal nothing about the key. Bad or tampered shares are detected and outvoted when enough good ones are present.
 - **Undetected tampering:** any change that error correction cannot undo fails authentication.
 - **Spotting repeated messages:** fresh salt and nonce, random synonymous codons, random padding.
 - **Learning exact length:** gene and pool frames are padded to 64 bytes by default.
@@ -298,6 +324,8 @@ The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The
 - **Glow-mode detection by statistics.** Synonymous codons are chosen uniformly rather than with a real organism's codon bias, so careful analysis can tell a glowing gene from a natural one. The 64-bit tag also gives weaker forgery resistance than the full 128-bit tag.
 - **Insertions and deletions in gene and glow modes.** These shift the reading frame and break decoding.
 - **Forward secrecy.** A leaked private key exposes every message encrypted to it.
+- **Expiry enforcement.** Expiry dates are advisory. A key holder using modified software can read an expired message.
+- **Share collusion.** Any `k` share holders together can open a quorum message; that is the design.
 - **Watermark privacy.** It is public by design.
 
 The code has not had an independent security audit. See [SECURITY.md](SECURITY.md).

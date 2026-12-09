@@ -8,7 +8,7 @@ Encryption that lives in DNA. Genome Cipher encrypts text or files with standard
 | **glow** | Your message hidden in the codon choices of a real protein. The DNA still encodes exactly that protein (EGFP by default) | Short secrets, up to 29 bytes in EGFP |
 | **pool** | A set of short, independent DNA fragments using a fountain code | DNA data-storage experiments: decode from any large enough subset, in any order |
 
-You can lock a message with a **passphrase** or encrypt it to one or more **public keys**, and you can **sign** it so recipients can see who sent it.
+You can lock a message with a **passphrase**, encrypt it to one or more **public keys**, or split it into a **quorum**, so that any *k* of *n* people can open it together. You can **sign** it so recipients see who sent it, and give it an **expiry date**. Every public key also has a **picture**, so people can compare keys at a glance.
 
 **[Try the live demo →](https://mihirm204.github.io/genome-cipher/)** It runs entirely in your browser.
 
@@ -37,6 +37,9 @@ text ─► compress ─► frame + sign + pad ─► AES-256-GCM ─► envelop
 | **Keyed alphabet and layout** | Your key decides which amino acids carry data and where the introns go | A private genetic code; RNA splicing |
 | **Fountain code** | Any large enough subset of fragments rebuilds the data | — |
 | **Read consensus** | Groups noisy copies of a fragment and votes, column by column | How sequencing pipelines call bases |
+| **Quorum (Shamir secret sharing)** | Any *k* of *n* share-holders can open a message; fewer learn nothing; bad shares are spotted and outvoted | Quorum sensing: bacteria act only when enough of them signal |
+| **Key pictures** | Each public key folds into its own self-avoiding chain, for comparing keys at a glance | Lock-and-key recognition by shape |
+| **Expiry dates** | A signed "use by" date that decoders enforce by default | Apoptosis: programmed self-limitation |
 | **Case watermark** | Optional public tag in upper/lower case | Methylation |
 
 The byte-level format is in [SPEC.md](SPEC.md). Security notes and how to report a problem are in [SECURITY.md](SECURITY.md).
@@ -50,6 +53,7 @@ All the security comes from **AES-256-GCM and your passphrase or private key**. 
 - **Compression can leak a little about content.** If an attacker could mix their own text into your message and watch the output size, use `--no-compress`.
 - **Glow mode can be told apart from a natural gene** by statistical analysis, because codons are chosen uniformly rather than with an organism's real codon bias.
 - **Gene and glow modes repair substitutions, not insertions or deletions.** Pool mode handles both.
+- **Expiry dates are advisory.** Someone holding the key and using modified software can still read an expired message.
 - **This project hasn't had an independent security audit.** For high-stakes secrets, use a well-reviewed tool such as [age](https://age-encryption.org).
 
 ## Command line
@@ -66,6 +70,13 @@ genome-cipher keygen -o me.key                               # prints your publi
 genome-cipher encode "launch at dawn" -r gcpub1… --sign me.key -o note.dna
 genome-cipher decode -i note.dna --identity me.key           # shows who signed it
 
+# quorum: any 3 of 5 people can open it
+genome-cipher encode "vault: 12-34-56" --quorum 3of5 --expires 30d -o vault.dna   # writes vault.dna.share1 … share5
+genome-cipher decode -i vault.dna --share vault.dna.share1 --share vault.dna.share4 --share vault.dna.share5
+
+# key pictures
+genome-cipher fingerprint gcpub1… -o key.svg
+
 # glow mode
 genome-cipher encode "meet 9pm" --mode glow -o gfp.dna       # hidden in EGFP
 genome-cipher capacity EGFP
@@ -80,7 +91,7 @@ genome-cipher mutate --count 10 -i note.dna | genome-cipher decode
 genome-cipher check -i note.dna                              # GC content, base runs, enzyme sites
 ```
 
-New in 2.1: `--scrypt-logn <n>`, `--kdf pbkdf2`, `--no-compress` and `--exact-recipients`.
+New in 2.1: `--scrypt-logn <n>`, `--kdf pbkdf2`, `--no-compress` and `--exact-recipients`. New in 2.2: `--quorum <k>of<n>`, `--share`, `--expires`, `--allow-expired` and the `fingerprint` command.
 
 Give the passphrase with `--key-file <file>`, the `GENOME_CIPHER_KEY` environment variable, or `--key` (visible in shell history). Otherwise you're prompted. `decode` works out the mode by itself. Run `genome-cipher --help` for every option.
 
@@ -103,6 +114,15 @@ const d = await gc.decodeDetailed(note, bob.secret);
 d.text;                                       // 'for Bob'
 d.signature;                                  // { valid: true, publicKey, fingerprint }
 
+// quorum: any 3 of 5
+const q = await gc.encodeDetailed('vault: 12-34-56', null, { quorum: { threshold: 3, shares: 5 }, expires: '30d' });
+q.shares;                                     // five 'gcshare1…' strings: give one to each person
+await gc.decode(q.sequence, { shares: [q.shares[0], q.shares[2], q.shares[4]] });
+
+// key pictures
+await gc.fingerprintGlyph(alice.publicKey);  // an SVG string
+await gc.fingerprintArt(alice.publicKey);    // a text version for terminals
+
 // other modes
 await gc.encode('meet 9pm', 'pw', { mode: 'glow' });              // protein: 'EGFP' or any amino-acid string
 await gc.encode(fileBytes, 'pw', { mode: 'pool', filename: 'photo.jpg' });
@@ -114,14 +134,18 @@ await gc.encode(fileBytes, 'pw', { mode: 'pool', filename: 'photo.jpg' });
 | `decode(text, key)` / `decodeBytes(text, key)` | text / bytes, any mode. `key` is a passphrase, a secret key, or `{ passphrase, identity, iterations }` |
 | `encodeDetailed` / `decodeDetailed` | the same plus region maps, stats, repair counts, signature and watermark |
 | `generateIdentity()`, `publicKeyOf(secret)`, `parsePublicKey(str)` | identities |
+| `fingerprintGlyph(pub)`, `fingerprintArt(pub)` | key pictures (SVG / text) |
+| `parseShare(str)` | quorum share details |
 | `hideInGene`, `revealFromGene`, `glowCapacity(protein)`, `translate(dna)` | glow mode |
 | `encodePool`, `decodePool`, `simulateSequencing(oligos, opts)` | pool mode |
 | `detectMode(text)`, `inspect(text)` | which mode, and public facts |
 | `mutate`, `checkSynthesis`, `readWatermark`, `toFasta`, `reverseComplement` | utilities |
 
-**Encode options:** `mode`, `recipients`, `signWith`, `scryptLogN` (10–20, default 17 = 128 MB), `kdf` (`'pbkdf2'` with `iterations`, for compatibility), `compress` (default on), `hideRecipientCount` (default on), `ecc` (gene, default 16), `pad` (default 64), `watermark`, `format` (`'raw'` or `'fasta'` for gene; `'fasta'` or `'csv'` for pool), `filename`, `protein` (glow), `redundancy` (pool, default 0.5).
+**Encode options:** `mode`, `recipients`, `quorum` (`{ threshold, shares }`; use `encodeDetailed` to receive the shares), `expires` (a date, ISO string, milliseconds, or `'7d'`-style duration), `signWith`, `scryptLogN` (10–20, default 17 = 128 MB), `kdf` (`'pbkdf2'` with `iterations`, for compatibility), `compress` (default on), `hideRecipientCount` (default on), `ecc` (gene, default 16), `pad` (default 64), `watermark`, `format` (`'raw'` or `'fasta'` for gene; `'fasta'` or `'csv'` for pool), `filename`, `protein` (glow), `redundancy` (pool, default 0.5).
 
-**Errors** are `GenomeCipherError` with a `code`: `INPUT`, `FORMAT`, `KEY`, `CAPACITY`, `CORRUPT`, `AUTH_FAILED`, `NEEDS_PASSPHRASE` or `NEEDS_IDENTITY`.
+**Decode options** (when the key is an object): `passphrase`, `identity`, `shares`, `allowExpired`, plus `scryptLogN`/`iterations` for glow mode. The result includes `signature`, `quorum` (shares used, bad shares) and `expiresAt` when present.
+
+**Errors** are `GenomeCipherError` with a `code`: `INPUT`, `FORMAT`, `KEY`, `CAPACITY`, `CORRUPT`, `AUTH_FAILED`, `EXPIRED`, `NEEDS_PASSPHRASE`, `NEEDS_IDENTITY` or `NEEDS_SHARES`.
 
 ## Library (Python)
 
@@ -140,6 +164,9 @@ gc.decode(seq, "my passphrase")
 alice, bob = gc.generate_identity(), gc.generate_identity()
 note = gc.encode("hi", None, recipients=[bob["publicKey"]], sign_with=alice["secret"])
 gc.decode_detailed(note, bob["secret"])["signature"]
+
+seq, shares = gc.encode_quorum("vault", 3, 5, expires="30d")
+gc.decode(seq, [shares[0], shares[2], shares[4]])
 
 gc.encode("meet 9pm", "pw", mode="glow")
 gc.encode(b"...", "pw", mode="pool")
@@ -163,11 +190,14 @@ With no read errors, a pool decodes from a random 1.3× the minimum number of fr
 
 ```bash
 npm install
-npm test             # 60 JavaScript tests, including fuzzing and the published test vectors
+npm test             # 68 JavaScript tests, including fuzzing and the published test vectors
+npm run fuzz         # evolutionary, coverage-guided fuzzer (see below)
 npm run test:cross   # JavaScript ↔ Python compatibility (needs Python 3.9+ and `pip install cryptography pytest`)
 npm run build        # bundles the library into docs/index.html
 node scripts/make-vectors.js   # regenerate test/vectors/current.json (legacy.json must never change)
 ```
+
+**Evolutionary fuzzer.** `scripts/evolve-fuzz.js` takes its cue from Michael Conrad's EVOLVE, described in Janine Benyus's *Biomimicry*. A population of inputs mutates and recombines, and V8's built-in coverage measures which code each one reaches. Inputs that reach new code survive and breed. Anything that crashes the decoder, or takes longer than the time budget, is saved to `fuzz-findings/`. A 120-generation run (2,408 inputs) reached 484 code blocks with no crashes. The slowest input, a damaged fragment pool, took about 1.3 seconds. CI runs a short session on every push.
 
 **Test vectors.** `test/vectors/legacy.json` and `current.json` hold sequences with their keys and expected plaintext. Any implementation of [SPEC.md](SPEC.md) should decode all of them; the JavaScript and Python test suites both check this.
 
@@ -185,6 +215,8 @@ src/code.js       genetic code  src/rs.js        Reed-Solomon
 src/crypto.js     Web Crypto wrappers
 src/sequence.js   FASTA/FASTQ, watermark, checks
 python/           Python port and its tests
+src/shamir.js     quorum secret sharing  src/glyph.js  key pictures
+scripts/          demo build, test vectors, evolutionary fuzzer
 test/             JavaScript tests, fuzz tests, test vectors, cross-language tests
 bin/              command line
 demo/ → docs/     demo page source → built page

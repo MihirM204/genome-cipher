@@ -13,6 +13,10 @@ const MSG = 'Cross-language check 🌻 ' + 'x'.repeat(200);
 
 const cases = [];
 cases.push({ name: 'gene recipients x3 (decoys)', key: bob.secret, text: MSG, seq: await gc.encode(MSG, null, { recipients: [alice.publicKey, bob.publicKey, (await gc.generateIdentity()).publicKey] }) });
+const quo = await gc.encodeDetailed(MSG, null, { quorum: { threshold: 3, shares: 5 }, expires: '30d' });
+cases.push({ name: 'gene quorum 3 of 5 + expiry', shares: [quo.shares[0], quo.shares[2], quo.shares[4]], text: MSG, seq: quo.sequence });
+const quoPool = await gc.encodeDetailed(MSG, null, { mode: 'pool', quorum: { threshold: 2, shares: 3 } });
+cases.push({ name: 'pool quorum 2 of 3', shares: quoPool.shares.slice(1), text: MSG, seq: quoPool.sequence });
 cases.push({ name: 'gene compressed', key: 'pw', text: 'abc '.repeat(500), seq: await gc.encode('abc '.repeat(500), 'pw', F) });
 cases.push({ name: 'gene passphrase', key: 'pw', text: MSG, seq: await gc.encode(MSG, 'pw', { ...F, watermark: 'js' }) });
 cases.push({ name: 'gene recipients + signature', key: bob.secret, signer: alice.publicKey, text: MSG, seq: await gc.encode(MSG, null, { recipients: [alice.publicKey, bob.publicKey], signWith: alice.secret }) });

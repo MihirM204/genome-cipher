@@ -17,6 +17,7 @@ Commands
   decode                 decrypt any mode (auto-detected) from -i or stdin
   keygen -o <file>       create an identity; prints your public key
   pubkey --identity <f>  print the public key of an identity
+  fingerprint <gcpub1…>  show a key's fingerprint and its picture (or --identity <f>)
   inspect                public facts about a sequence (no key needed)
   check                  synthesis report: GC, runs, restriction sites
   capacity [protein]     how many bytes glow mode can hide
@@ -26,6 +27,9 @@ Commands
 Encode options
   -m, --mode <gene|glow|pool>
   -r, --recipient <gcpub1…>   encrypt to a public key (repeatable); no passphrase
+  -q, --quorum <k>of<n>       split the key into n shares, any k of which open it;
+                              shares go to <output>.share1 … (or are printed)
+      --expires <when>        refuse to decode after a date (2027-01-31) or duration (7d, 12h)
       --sign <file>           sign with your identity
   -p, --protein <name|seq>    glow carrier (default EGFP)
   -f, --fasta                 gene: FASTA output
@@ -40,6 +44,8 @@ Encode options
 Common
   -i, --input <file>   -o, --output <file>
       --identity <file>   your secret key (to decode public-key messages)
+      --share <file|str>  a quorum share (repeat for each one you have)
+      --allow-expired     read a message even after its expiry date
       --key-file <file> | GENOME_CIPHER_KEY | --key <text> | prompt
 
 Simulate options
@@ -61,6 +67,10 @@ const { values: o, positionals } = parseArgs({
     output: { type: 'string', short: 'o' },
     mode: { type: 'string', short: 'm' },
     recipient: { type: 'string', short: 'r', multiple: true },
+    quorum: { type: 'string', short: 'q' },
+    expires: { type: 'string' },
+    share: { type: 'string', multiple: true },
+    'allow-expired': { type: 'boolean' },
     sign: { type: 'string' },
     protein: { type: 'string', short: 'p' },
     fasta: { type: 'boolean', short: 'f' },
@@ -180,11 +190,26 @@ const commands = {
     };
     for (const k of Object.keys(opts)) if (opts[k] === undefined) delete opts[k];
     if (o.sign) opts.signWith = readFileSync(o.sign, 'utf8');
+    if (o.expires) opts.expires = o.expires;
     let key = null;
-    if (o.recipient?.length) opts.recipients = o.recipient;
+    if (o.quorum) {
+      const m = /^(\d+)\s*(?:of|\/)\s*(\d+)$/i.exec(o.quorum);
+      if (!m) fail('--quorum takes a value like 3of5');
+      opts.quorum = { threshold: Number(m[1]), shares: Number(m[2]) };
+    } else if (o.recipient?.length) opts.recipients = o.recipient;
     else key = await passphrase(true);
     const r = await gc.encodeDetailed(input, key, opts);
     emit(r.sequence);
+    if (r.shares) {
+      if (o.output) {
+        r.shares.forEach((sh, i) => writeFileSync(`${o.output}.share${i + 1}`, sh + '\n', { mode: 0o600 }));
+        say(`Wrote ${r.shares.length} shares: ${o.output}.share1 … .share${r.shares.length}. Any ${opts.quorum.threshold} open it; give one to each person.`);
+      } else {
+        say(`\nShares (any ${opts.quorum.threshold} of ${r.shares.length} open it; give one to each person):`);
+        r.shares.forEach((sh, i) => say(`  ${i + 1}: ${sh}`));
+      }
+    }
+    if (opts.expires) say(`Expires: ${new Date(gc.parseExpiry(opts.expires) * 1000).toISOString()}`);
     if (mode === 'pool') say(`${r.stats.oligos} oligos × ${r.stats.oligoLength} nt (${r.stats.totalBases.toLocaleString()} bases, ${r.stats.bitsPerBase.toFixed(2)} bits/base)`);
   },
 
@@ -193,12 +218,15 @@ const commands = {
     const mode = gc.detectMode(text);
     if (!mode) fail('this does not look like Genome Cipher output');
     let creds;
-    if (o.identity) creds = { identity: readFileSync(o.identity, 'utf8') };
+    if (o.share?.length) creds = { shares: o.share.map((s) => (existsSync(s) ? readFileSync(s, 'utf8') : s).trim()) };
+    else if (o.identity) creds = { identity: readFileSync(o.identity, 'utf8') };
     else {
       const info = mode === 'gene' ? gc.inspect(text) : {};
-      if (info.encryption === 'recipients') fail(`this message is encrypted to ${info.recipients} public key(s); pass --identity <your key file>`);
+      if (info.encryption === 'recipients') fail(`this message is encrypted to public keys; pass --identity <your key file>`);
+      if (info.encryption === 'quorum') fail('this message needs quorum shares; pass --share <file> once per share');
       creds = { passphrase: await passphrase(false) };
     }
+    if (o['allow-expired']) creds.allowExpired = true;
     if (o.iterations) creds.iterations = num('iterations', o.iterations);
     if (o['scrypt-logn']) creds.scryptLogN = num('scrypt-logn', o['scrypt-logn']);
     let r;
@@ -206,6 +234,8 @@ const commands = {
       r = await gc.decodeDetailed(text, creds);
     } catch (e) {
       if (e.code === 'NEEDS_IDENTITY') fail(`${e.message} Use --identity <file>.`);
+      if (e.code === 'NEEDS_SHARES') fail(`${e.message} Use --share <file> once per share.`);
+      if (e.code === 'EXPIRED') fail(`${e.message.replace('Pass allowExpired', 'Use --allow-expired')}`);
       if (e.report) say(JSON.stringify(e.report));
       throw e;
     }
@@ -214,7 +244,15 @@ const commands = {
       if (fixed) say(`Repaired ${fixed} damaged byte(s).`);
     }
     if (r.report) say(`Reads: ${r.report.reads} (${r.report.usable} usable, ${r.report.recoveredByConsensus} rescued by consensus) → ${r.report.uniqueOligos} distinct oligos`);
-    if (r.signature) say(`${r.signature.valid ? 'Valid' : 'INVALID'} signature from ${r.signature.fingerprint}\n  ${r.signature.publicKey}`);
+    if (r.signature) {
+      say(`${r.signature.valid ? 'Valid' : 'INVALID'} signature from ${r.signature.fingerprint}\n  ${r.signature.publicKey}`);
+      say(await gc.fingerprintArt(r.signature.publicKey));
+    }
+    if (r.quorum) {
+      say(`Opened with shares ${r.quorum.sharesUsed.join(', ')} (needed ${r.quorum.threshold}).`);
+      if (r.quorum.badShares.length) say(`Warning: share(s) ${r.quorum.badShares.join(', ')} did not match. They may be damaged or tampered with.`);
+    }
+    if (r.expiresAt) say(r.expired ? `EXPIRED on ${r.expiresAt} (read anyway because of --allow-expired)` : `Expires: ${r.expiresAt}`);
     if (r.watermark) say(`Watermark: ${r.watermark}`);
     if (r.kind === 'text' && !o.output) return process.stdout.write(r.text + '\n');
     const out = o.output || (r.filename ? basename(r.filename) : null);
@@ -230,7 +268,19 @@ const commands = {
     const id = await gc.generateIdentity();
     writeFileSync(o.output, `# Genome Cipher secret key. Keep this private.\n# public: ${id.publicKey}\n# fingerprint: ${id.fingerprint}\n${id.secret}\n`, { mode: 0o600 });
     say(`Secret key written to ${o.output}. Fingerprint ${id.fingerprint}`);
+    say(await gc.fingerprintArt(id.publicKey));
     process.stdout.write(id.publicKey + '\n');
+  },
+
+  async fingerprint() {
+    const pub = o.identity ? await gc.publicKeyOf(readFileSync(o.identity, 'utf8')) : (rest[0] || (await readText())).trim();
+    const k = await gc.parsePublicKey(pub);
+    const { fingerprint } = await import('../src/keys.js');
+    process.stdout.write(`${await fingerprint(k.xPublic, k.edPublic)}\n${await gc.fingerprintArt(pub)}\n`);
+    if (o.output) {
+      writeFileSync(o.output, await gc.fingerprintGlyph(pub, { size: 240, background: '#ffffff' }));
+      say(`Wrote ${o.output}`);
+    }
   },
 
   async pubkey() {

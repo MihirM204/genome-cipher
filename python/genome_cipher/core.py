@@ -10,6 +10,9 @@ import secrets
 import struct
 import unicodedata
 import zlib
+import time
+import re as _re
+from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -80,6 +83,10 @@ def codons_to_bytes(codons: list[str], alphabet: list[str]) -> bytes:
 # ------------------------------------------------------------ crypto
 
 def pbkdf2(passphrase: str, salt: bytes, iterations: int, length: int) -> bytes:
+    if isinstance(passphrase, Credentials):  # v1 genes pass the credentials object straight through
+        if not passphrase.passphrase:
+            raise GenomeCipherError("NEEDS_PASSPHRASE", "This sequence is locked with a passphrase.")
+        passphrase = passphrase.passphrase
     pw = unicodedata.normalize("NFC", passphrase).encode()
     return hashlib.pbkdf2_hmac("sha256", pw, salt, iterations, length)
 
@@ -348,10 +355,14 @@ def _sig_message(header: bytes, body: bytes) -> bytes:
 
 def seal(kind: int, data: bytes, filename=None, *, passphrase=None, recipients=None, sign_with=None,
          iterations=600_000, pad=64, kdf="scrypt", scrypt_log_n=SCRYPT_DEFAULT, hide_recipient_count=True,
-         compress=True):
-    """Returns (header, ciphertext, struct_key)."""
+         compress=True, quorum=None, expires=None):
+    """Returns (header, ciphertext, struct_key). `quorum` comes from create_quorum()."""
     salt, nonce = os.urandom(16), os.urandom(12)
-    if recipients:
+    if quorum:
+        salt = quorum["salt"]
+        header = bytes([2, 4, quorum["threshold"], 0]) + salt + nonce
+        bits = hkdf(quorum["file_key"], salt, "genome-cipher/v2/keys", 64)
+    elif recipients:
         if len(recipients) > 32:
             raise GenomeCipherError("INPUT", "At most 32 recipients.")
         recips = [parse_public_key(r) for r in recipients]
@@ -398,7 +409,10 @@ def seal(kind: int, data: bytes, filename=None, *, passphrase=None, recipients=N
         z = c.compress(data) + c.flush()
         if len(z) < len(data):
             data, compressed = z, True
-    body = bytes([kind, (1 if signer else 0) | (2 if compressed else 0)]) + struct.pack(">I", len(data)) + bytes([len(name)]) + name + data
+    exp = parse_expiry(expires)
+    flags = (1 if signer else 0) | (2 if compressed else 0) | (4 if exp is not None else 0)
+    body = (bytes([kind, flags]) + struct.pack(">I", len(data)) + bytes([len(name)]) + name
+            + (struct.pack(">Q", exp) if exp is not None else b"") + data)
     frame = body
     if signer:
         priv = serialization.load_der_private_key(signer["ed_priv"], None)
@@ -413,8 +427,10 @@ def parse_header(b: bytes) -> dict:
         raise GenomeCipherError("FORMAT", "Envelope header is truncated.")
     if b[0] != 2:
         raise GenomeCipherError("FORMAT", f"Unsupported format version {b[0]}.")
-    if b[1] not in (1, 2, 3):
+    if b[1] not in (1, 2, 3, 4):
         raise GenomeCipherError("FORMAT", "Unknown encryption mode.")
+    if b[1] == 4 and b[2] < 2:
+        raise GenomeCipherError("FORMAT", "Header has an invalid quorum threshold.")
     if b[1] == 3 and not (SCRYPT_MIN <= b[2] <= SCRYPT_MAX):
         raise GenomeCipherError("FORMAT", "Header has an unsupported scrypt cost.")
     n = b[3] if b[1] == 2 else 0
@@ -423,14 +439,30 @@ def parse_header(b: bytes) -> dict:
     length = header_length(n)
     if len(b) < length:
         raise GenomeCipherError("FORMAT", "Envelope header is truncated.")
-    return {"mode": "recipients" if b[1] == 2 else "passphrase",
+    return {"mode": {2: "recipients", 4: "quorum"}.get(b[1], "passphrase"), "threshold": b[2] if b[1] == 4 else None,
             "kdf": {1: "pbkdf2", 3: "scrypt"}.get(b[1]), "iterations": b[2] * 10_000 if b[1] == 1 else None,
             "scrypt_log_n": b[2] if b[1] == 3 else None, "recipients": n,
             "salt": b[4:20], "nonce": b[20:32], "length": length, "bytes": bytes(b[:length])}
 
 
-def unlock(h: dict, passphrase=None, identity=None):
-    """Returns (aes_key, struct_key)."""
+class Credentials:
+    """Everything that can open a message. Passed through the decoders' passphrase argument."""
+
+    def __init__(self, passphrase=None, identity=None, shares=None):
+        self.passphrase, self.identity, self.shares = passphrase, identity, list(shares or [])
+        self.quorum_report = None
+
+
+def unlock(h: dict, passphrase=None, identity=None, shares=None, report=None):
+    """Returns (aes_key, struct_key). `report`, if a dict, receives quorum details."""
+    if isinstance(passphrase, Credentials):
+        creds = passphrase
+        passphrase, identity, shares = creds.passphrase, identity or creds.identity, creds.shares
+        if h["mode"] == "quorum":
+            creds.quorum_report = {}
+            report = creds.quorum_report
+    if h["mode"] == "quorum":
+        return _unlock_quorum(h, shares or [], report if report is not None else {})
     if h["mode"] == "passphrase":
         if not passphrase:
             raise GenomeCipherError("NEEDS_PASSPHRASE", "This sequence is locked with a passphrase.")
@@ -467,12 +499,17 @@ def open_payload(h: dict, aes_key: bytes, ciphertext: bytes) -> dict:
     kind, flags = buf[0], buf[1]
     (length,) = struct.unpack(">I", buf[2:6])
     name_len = buf[6]
-    body = 7 + name_len + length
+    ex = 8 if flags & 4 else 0
+    body = 7 + name_len + ex + length
     signed = bool(flags & 1)
     if body + (SIG_BLOCK if signed else 0) > len(buf):
         raise GenomeCipherError("CORRUPT", "Decrypted payload is malformed.")
-    res = {"kind": {KIND_TEXT: "text", KIND_FILE: "file"}.get(kind, "bytes"), "bytes": bytes(buf[7 + name_len : body]),
+    res = {"kind": {KIND_TEXT: "text", KIND_FILE: "file"}.get(kind, "bytes"), "bytes": bytes(buf[7 + name_len + ex : body]),
            "filename": buf[7 : 7 + name_len].decode() if name_len else None, "signature": None}
+    if ex:
+        (secs,) = struct.unpack(">Q", buf[7 + name_len : 15 + name_len])
+        res["expiresAt"] = datetime.fromtimestamp(secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        res["expired"] = time.time() > secs
     if flags & 2:
         try:
             d = zlib.decompressobj(-15)
@@ -494,3 +531,99 @@ def open_payload(h: dict, aes_key: bytes, ciphertext: bytes) -> dict:
     if res["kind"] == "text":
         res["text"] = res["bytes"].decode()
     return res
+
+
+# ------------------------------------------------------------ expiry
+
+def parse_expiry(v):
+    """A datetime, ISO date string, epoch milliseconds, or duration like '7d'. Returns epoch seconds."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, datetime):
+        ms = v.timestamp() * 1000
+    elif isinstance(v, (int, float)):
+        ms = float(v)
+    else:
+        m = _re.fullmatch(r"\s*(\d+)\s*([mhdw])\s*", str(v), _re.I)
+        if m:
+            ms = time.time() * 1000 + int(m[1]) * {"m": 60e3, "h": 3600e3, "d": 86400e3, "w": 604800e3}[m[2].lower()]
+        else:
+            try:
+                d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            except ValueError:
+                raise GenomeCipherError("INPUT", f'Could not read the expiry "{v}".') from None
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            ms = d.timestamp() * 1000
+    if ms <= time.time() * 1000:
+        raise GenomeCipherError("INPUT", "The expiry is in the past.")
+    return int(ms // 1000)
+
+
+# ------------------------------------------------------------ quorum
+
+SHARE_PREFIX = "gcshare1"
+
+
+def _share_check(file_key):
+    return hashlib.sha256(b"genome-cipher/v2/quorum-check" + file_key).digest()[:4]
+
+
+def create_quorum(threshold: int, total: int):
+    """Returns (quorum, shares): pass quorum to seal(), give one share string to each holder."""
+    from .shamir import split
+    if not (2 <= threshold <= total <= 255):
+        raise GenomeCipherError("INPUT", "A quorum needs 2 <= threshold <= shares <= 255.")
+    file_key, salt = os.urandom(32), os.urandom(16)
+    check = _share_check(file_key)
+    shares = []
+    for x, y in split(file_key, threshold, total):
+        body = salt[:8] + bytes([x, threshold, total]) + y + check
+        shares.append(SHARE_PREFIX + b64u(body + hashlib.sha256(body).digest()[:4]))
+    return {"threshold": threshold, "file_key": file_key, "salt": salt}, shares
+
+
+def parse_share(s: str) -> dict:
+    s = str(s).strip()
+    if not s.startswith(SHARE_PREFIX):
+        raise GenomeCipherError("KEY", f'Not a Genome Cipher share: "{s[:12]}…"')
+    try:
+        b = unb64u(s[len(SHARE_PREFIX):])
+    except Exception:
+        raise GenomeCipherError("KEY", "Share is not valid base64.") from None
+    if len(b) != 51:
+        raise GenomeCipherError("KEY", "Share has the wrong length.")
+    if not hmac.compare_digest(hashlib.sha256(b[:47]).digest()[:4], b[47:]):
+        raise GenomeCipherError("KEY", "Share checksum failed (typo or truncated?).")
+    return {"id": b[:8], "x": b[8], "threshold": b[9], "total": b[10], "y": b[11:43], "check": b[43:47]}
+
+
+def _unlock_quorum(h, given, report):
+    from .shamir import combine, subsets
+    if not given:
+        raise GenomeCipherError("NEEDS_SHARES", f"This sequence needs {h['threshold']} shares to open.")
+    by_x = {}
+    for g in given:
+        sh = parse_share(g)
+        if sh["id"] != h["salt"][:8]:
+            raise GenomeCipherError("KEY", f"Share #{sh['x']} belongs to a different message.")
+        by_x.setdefault(sh["x"], sh)
+    shares = list(by_x.values())
+    k = h["threshold"]
+    if len(shares) < k:
+        raise GenomeCipherError("NEEDS_SHARES", f"This sequence needs {k} different shares; got {len(shares)}.")
+    tally = {}
+    for sh in shares:
+        tally[sh["check"]] = tally.get(sh["check"], 0) + 1
+    check = max(tally.items(), key=lambda kv: kv[1])[0]
+    for pick in subsets(len(shares), k):
+        chosen = [shares[i] for i in pick]
+        file_key = combine([(c["x"], c["y"]) for c in chosen])
+        if _share_check(file_key) == check:
+            used = {c["x"] for c in chosen}
+            good = [(c["x"], c["y"]) for c in chosen]
+            bad = [s["x"] for s in shares if s["x"] not in used and combine(good[1:] + [(s["x"], s["y"])]) != file_key]
+            report.update(threshold=k, sharesGiven=len(shares), sharesUsed=sorted(used), badShares=bad)
+            bits = hkdf(file_key, h["salt"], "genome-cipher/v2/keys", 64)
+            return bits[:32], bits[32:]
+    raise GenomeCipherError("AUTH_FAILED", f"No {k} of these shares combine correctly. Some may be damaged or from another message.")

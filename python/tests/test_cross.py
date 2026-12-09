@@ -27,14 +27,14 @@ def test_degree_tables_match_javascript_exactly():
         assert neighbors(n["seed"], n["K"]) == n["n"]
 
 
-@pytest.mark.parametrize("i", range(14))
+@pytest.mark.parametrize("i", range(16))
 def test_python_decodes_javascript(i):
     cases = load()["cases"]
     if i >= len(cases):
         pytest.skip()
     c = cases[i]
     kw = {k: v for k, v in {"iterations": c.get("iterations"), "scrypt_log_n": c.get("scryptLogN")}.items() if v}
-    d = gc.decode_detailed(c["seq"], c["key"], **kw)
+    d = gc.decode_detailed(c["seq"], c["shares"] if c.get("shares") else c["key"], **kw)
     assert d["text"] == c["text"], c["name"]
     if c.get("signer"):
         assert d["signature"]["valid"] and d["signature"]["publicKey"] == c["signer"]
@@ -50,7 +50,10 @@ def test_write_cases_for_javascript():
          "seq": gc.encode(msg, None, recipients=[bob["publicKey"]], sign_with=alice["secret"])},
         {"name": "glow", "key": "pw", "scryptLogN": 10, "text": "python glow",
          "seq": gc.encode("python glow", "pw", mode="glow", scrypt_log_n=10)},
+        {"name": "quorum 2 of 3 + expiry", "shares": None, "text": msg, "seq": None},
         {"name": "pool", "key": bob["secret"], "text": msg * 2,
          "seq": gc.encode(msg * 2, None, mode="pool", recipients=[bob["publicKey"]])},
     ]
+    seq, shares = gc.encode_quorum(msg, 2, 3, expires="30d")
+    cases[3].update(seq=seq, shares=[shares[0], shares[2]])
     (OUT / "py.json").write_text(json.dumps({"cases": cases}))

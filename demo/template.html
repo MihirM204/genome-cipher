@@ -48,6 +48,7 @@
   }
 
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html { -webkit-text-size-adjust: 100%; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.55 var(--body); }
   .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px 72px; }
@@ -150,6 +151,25 @@
   section > h2.sec { font: 700 28px var(--display); margin: 48px 0 4px; }
   section > p.sec { color: var(--ink-2); margin: 0; max-width: 700px; }
   footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--ink-2); font-size: 14px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .keys { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; margin-top: 20px; }
+  @media (max-width: 860px) { .keys { grid-template-columns: 1fr; } }
+  .idcard { display: flex; gap: 16px; align-items: flex-start; margin-top: 12px; }
+  .idcard .glyph { flex: 0 0 auto; width: 132px; height: 132px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; display: grid; place-items: center; }
+  .idcard .glyph svg { width: 120px; height: 120px; }
+  .idcard .facts { min-width: 0; flex: 1; }
+  .fp { font: 600 15px var(--mono); letter-spacing: 0.02em; }
+  .keytext { font: 12px/1.45 var(--mono); word-break: break-all; color: var(--ink-2); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+  .warn { font-size: 13px; color: var(--bad); margin-top: 8px; }
+  .shares { margin-top: 16px; border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--bg); }
+  .shares h3 { font: 700 16px var(--display); margin: 0 0 4px; }
+  .shares ol { margin: 10px 0 0; padding-left: 22px; font: 12px/1.6 var(--mono); word-break: break-all; }
+  .shares li + li { margin-top: 6px; }
+  .signer { display: flex; gap: 12px; align-items: center; margin-top: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+  .signer svg { width: 64px; height: 64px; flex: 0 0 auto; }
+  .signer .who { font-size: 14px; min-width: 0; }
+  .busy::after { content: ''; display: inline-block; width: 12px; height: 12px; margin-left: 8px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -2px; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .busy::after { animation: none; } }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>
 </head>
@@ -189,6 +209,8 @@
           <input type="file" id="decFile" accept=".fasta,.fa,.dna,.txt,.seq">
           <span id="decFileLabel">Or open a .fasta file</span>
         </label>
+        <label for="keyMaterial">Shares or secret key <span class="hint">only if it wasn't locked with a passphrase</span></label>
+        <textarea id="keyMaterial" class="mono" style="min-height:64px" placeholder="gcshare1… (one per line)  or  GC-SECRET-1-…" spellcheck="false"></textarea>
       </div>
 
       <label for="key">Passphrase</label>
@@ -232,6 +254,33 @@
             <input type="text" id="wm" placeholder="e.g. your name" maxlength="60">
           </div>
         </div>
+        <div class="grid2">
+          <div>
+            <label for="access">Who can open it</label>
+            <select id="access">
+              <option value="pass" selected>Anyone with the passphrase</option>
+              <option value="keys">Holders of these public keys</option>
+              <option value="2of3">Any 2 of 3 share-holders</option>
+              <option value="3of5">Any 3 of 5 share-holders</option>
+              <option value="4of7">Any 4 of 7 share-holders</option>
+            </select>
+          </div>
+          <div>
+            <label for="expires">Expires</label>
+            <select id="expires">
+              <option value="" selected>Never</option>
+              <option value="1h">In 1 hour</option>
+              <option value="1d">In 1 day</option>
+              <option value="7d">In 7 days</option>
+              <option value="30d">In 30 days</option>
+            </select>
+          </div>
+        </div>
+        <div id="recipBox" hidden>
+          <label for="recips">Public keys <span class="hint">one per line (gcpub1…)</span></label>
+          <textarea id="recips" class="mono" style="min-height:64px" spellcheck="false"></textarea>
+        </div>
+        <label class="check"><input type="checkbox" id="sign"> Sign with my key <span class="hint" id="signHint">(create one in Keys below)</span></label>
         <label class="check"><input type="checkbox" id="fasta" checked> Output as FASTA</label>
       </details>
 
@@ -264,6 +313,13 @@
         <button class="btn" id="toDecode" disabled>Send to decoder</button>
       </div>
       <div class="pipeline" id="pipeline" aria-label="Size at each layer"></div>
+      <div class="signer" id="signerBox" hidden></div>
+      <div class="shares" id="sharesBox" hidden>
+        <h3>Shares</h3>
+        <p class="lede" id="sharesLede" style="margin:0"></p>
+        <ol id="sharesList"></ol>
+        <div class="actions"><button class="btn" id="copyShares">Copy all</button><button class="btn" id="saveShares">Download as files</button></div>
+      </div>
     </div>
   </div>
 
@@ -293,6 +349,41 @@
     </div>
   </div>
 
+  <div class="keys">
+    <div class="panel">
+      <h2>Your key</h2>
+      <p class="lede">Make a key so people can encrypt to you, and so you can sign what you send. It stays in this tab only.</p>
+      <div class="actions" style="margin-top:0"><button class="btn primary" id="genKey">Create a key</button></div>
+      <div id="myKey" hidden>
+        <div class="idcard">
+          <div class="glyph" id="myGlyph"></div>
+          <div class="facts">
+            <div class="label" style="margin-top:0">Fingerprint</div>
+            <div class="fp" id="myFp"></div>
+            <div class="label">Public key <span class="hint">share this</span></div>
+            <div class="keytext" id="myPub"></div>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="copyPub">Copy public key</button>
+          <button class="btn" id="saveSecret">Download secret key</button>
+        </div>
+        <p class="warn">Download your secret key if you want to read messages sent to you later. Closing this tab loses it.</p>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Check a key</h2>
+      <p class="lede">Paste someone's public key and compare the picture with what they see on their screen. Different keys give different shapes.</p>
+      <label for="checkPub">Public key</label>
+      <input type="text" id="checkPub" placeholder="gcpub1…" spellcheck="false" autocomplete="off">
+      <div class="idcard" id="checkCard" hidden>
+        <div class="glyph" id="checkGlyph"></div>
+        <div class="facts"><div class="label" style="margin-top:0">Fingerprint</div><div class="fp" id="checkFp"></div></div>
+      </div>
+      <div class="status" id="checkStatus" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
   <section>
     <h2 class="sec">How the layers work</h2>
     <p class="sec">The security comes from standard, audited cryptography. The biology is camouflage and resilience on top.</p>
@@ -303,6 +394,9 @@
       <div class="layer"><span class="bio">Degenerate code</span><h3>Synonymous codons</h3><p>Each amino acid has several codons. The encoder picks one at random, so silent mutations change nothing.</p></div>
       <div class="layer"><span class="bio">Private genetic code</span><h3>Keyed alphabet</h3><p>Your key picks which 16 of 18 amino acids carry data, and in which order.</p></div>
       <div class="layer"><span class="bio">Splicing</span><h3>Exons and introns</h3><p>Your key decides where data stops and decoy introns begin. Introns carry real splice signals (GT…AG) and are discarded on read.</p></div>
+      <div class="layer"><span class="bio">Quorum sensing</span><h3>Shared secrets</h3><p>Split the key into shares, any k of which open the message, the way bacteria act only when enough of them signal together. Bad shares are spotted and outvoted.</p></div>
+      <div class="layer"><span class="bio">Lock and key</span><h3>Key pictures</h3><p>Each public key folds into its own shape, so two people can compare keys at a glance.</p></div>
+      <div class="layer"><span class="bio">Apoptosis</span><h3>Expiry dates</h3><p>A message can carry a signed "use by" date. Decoders refuse it afterwards unless you insist.</p></div>
       <div class="layer"><span class="bio">Methylation</span><h3>Case watermark</h3><p>An optional public tag rides in upper/lower case letters, readable without the key, like an epigenetic mark.</p></div>
     </div>
   </section>
@@ -318,6 +412,46 @@
 (() => {
   const G = window.GenomeCipher;
   const $ = (id) => document.getElementById(id);
+
+  // ---------------------------------------------------------- background worker
+  // Key stretching takes about a second; doing it in a worker keeps the page responsive.
+  const call = (() => {
+    let worker = null;
+    try {
+      const lib = document.getElementById('gc-lib').textContent;
+      const handler = `self.onmessage = async (e) => {
+        const { id, fn, args } = e.data;
+        try { postMessage({ id, ok: true, value: await GenomeCipher[fn](...args) }); }
+        catch (err) { postMessage({ id, ok: false, message: err.message, code: err.code }); }
+      };`;
+      worker = new Worker(URL.createObjectURL(new Blob([lib, '\n', handler], { type: 'text/javascript' })));
+    } catch {
+      worker = null;
+    }
+    const pending = new Map();
+    let next = 0;
+    if (worker) {
+      worker.onmessage = (e) => {
+        const p = pending.get(e.data.id);
+        pending.delete(e.data.id);
+        if (e.data.ok) p.resolve(e.data.value);
+        else p.reject(Object.assign(new Error(e.data.message), { code: e.data.code }));
+      };
+      worker.onerror = () => {
+        worker = null;
+      };
+    }
+    return (fn, ...args) =>
+      worker
+        ? new Promise((resolve, reject) => {
+            const id = next++;
+            pending.set(id, { resolve, reject });
+            worker.postMessage({ id, fn, args });
+          })
+        : G[fn](...args);
+  })();
+
+  let me = null; // { secret, publicKey, fingerprint } — this tab only
   const state = { mode: 'encode', encFile: null, raw: '', output: '', segments: [], stats: null, view: 'regions', mutated: null, decodedFile: null };
   const MAX_RENDER = 6000;
 
@@ -509,7 +643,10 @@
     const key = $('key').value;
     const btn = $('go');
     btn.disabled = true;
-    setStatus($('status'), state.mode === 'encode' ? 'Stretching key and encoding…' : 'Stretching key and decoding…');
+    setStatus($('status'), state.mode === 'encode' ? 'Stretching key and encoding' : 'Stretching key and decoding');
+    $('status').classList.add('busy');
+    $('sharesBox').hidden = true;
+    $('signerBox').hidden = true;
     const t0 = performance.now();
     try {
       if (state.mode === 'encode') {
@@ -520,18 +657,38 @@
           watermark: $('wm').value.trim(),
           format: $('fasta').checked ? 'fasta' : 'raw',
         };
+        let lockKey = key;
+        const access = $('access').value;
+        if (access === 'keys') {
+          opts.recipients = $('recips').value.split(/\s+/).filter(Boolean);
+          if (!opts.recipients.length) throw new Error('Add at least one public key, one per line.');
+          lockKey = null;
+        } else if (access !== 'pass') {
+          const [k, n] = access.split('of').map(Number);
+          opts.quorum = { threshold: k, shares: n };
+          lockKey = null;
+        }
+        if ($('expires').value) opts.expires = $('expires').value;
+        if ($('sign').checked) {
+          if (!me) throw new Error('Create a key in the Keys panel first, or untick "Sign with my key".');
+          opts.signWith = me.secret;
+        }
         let input = $('plain').value;
         if (state.encFile) {
           input = new Uint8Array(await state.encFile.arrayBuffer());
           opts.filename = state.encFile.name;
         }
-        const r = await G.encodeDetailed(input, key, opts);
+        const r = await call('encodeDetailed', input, lockKey, opts);
         Object.assign(state, { raw: r.raw, output: r.sequence, segments: r.segments, stats: r.stats, mutated: null, decodedFile: null });
         showResult();
-        setStatus($('status'), `Encoded ${fmt(r.stats.inputBytes)} bytes into ${fmt(r.stats.bases)} bases in ${Math.round(performance.now() - t0)} ms.`, 'ok');
+        let done = `Encoded ${fmt(r.stats.inputBytes)} bytes into ${fmt(r.stats.bases)} bases in ${Math.round(performance.now() - t0)} ms.`;
+        if (opts.recipients) done += ` Only the ${opts.recipients.length} key holder${opts.recipients.length === 1 ? '' : 's'} can open it.`;
+        if (opts.expires) done += ' It carries an expiry date.';
+        setStatus($('status'), done, 'ok');
+        if (r.shares) showShares(r.shares, opts.quorum.threshold);
       } else {
         const text = $('seqIn').value;
-        const d = await G.decodeDetailed(text, key);
+        const d = await call('decodeDetailed', text, decodeKey(key));
         const raw = clean(text);
         Object.assign(state, { raw, output: text, segments: d.segments, stats: null, mutated: null, decodedFile: d.kind === 'text' ? null : d });
         showResult();
@@ -544,13 +701,88 @@
         const fixed = d.corrected.header + d.corrected.body;
         let msg = `Decoded and verified.${fixed ? ` Repaired ${fixed} damaged byte${fixed === 1 ? '' : 's'}.` : ''}`;
         if (d.watermark) msg += ` Watermark: “${d.watermark}”.`;
+        if (d.quorum) {
+          msg += ` Opened with shares ${d.quorum.sharesUsed.join(', ')}.`;
+          if (d.quorum.badShares.length) msg += ` Share ${d.quorum.badShares.join(', ')} did not match and was ignored.`;
+        }
+        if (d.expiresAt) msg += ` Expires ${new Date(d.expiresAt).toLocaleString()}.`;
         setStatus($('status'), msg, 'ok');
+        if (d.signature) showSigner(d.signature);
       }
     } catch (e) {
       setStatus($('status'), e.message, 'bad');
     } finally {
+      $('status').classList.remove('busy');
       btn.disabled = false;
     }
+  }
+
+  /** Shares or a secret key pasted in the decoder take the place of the passphrase. */
+  function decodeKey(passphrase) {
+    const material = $('keyMaterial').value.trim();
+    if (material.includes('GC-SECRET-1-')) return { identity: material };
+    if (material.startsWith('gcshare1')) return { shares: material.split(/\s+/).filter(Boolean) };
+    if (!material && me) return { passphrase, identity: me.secret };
+    return passphrase;
+  }
+
+  function showShares(shares, k) {
+    $('sharesLede').textContent = `Any ${k} of these ${shares.length} shares open the message; fewer reveal nothing. Give one to each person, privately.`;
+    $('sharesList').innerHTML = shares.map((s) => `<li>${esc(s)}</li>`).join('');
+    $('sharesBox').hidden = false;
+    $('copyShares').onclick = async () => {
+      try { await navigator.clipboard.writeText(shares.join('\n')); setStatus($('status'), 'Shares copied.', 'ok'); }
+      catch { setStatus($('status'), 'Copy was blocked by the browser. Use Download instead.', 'bad'); }
+    };
+    $('saveShares').onclick = () => shares.forEach((s, i) => download(`share-${i + 1}-of-${shares.length}.txt`, s + '\n', 'text/plain'));
+  }
+
+  async function showSigner(sig) {
+    const svg = await G.fingerprintGlyph(sig.publicKey, { size: 64 });
+    const mine = me && me.publicKey === sig.publicKey;
+    $('signerBox').innerHTML = `${svg}<div class="who"><strong>${sig.valid ? 'Signed' : 'Signature INVALID'}</strong>${mine ? ' by you' : ''}<br><span class="fp">${esc(sig.fingerprint)}</span><br><span class="hint">Compare this picture with the sender's.</span></div>`;
+    $('signerBox').hidden = false;
+  }
+
+  // ---------------------------------------------------------- keys panel
+  $('access').addEventListener('change', () => {
+    $('recipBox').hidden = $('access').value !== 'keys';
+    $('key').disabled = $('access').value !== 'pass' && state.mode === 'encode';
+  });
+  $('genKey').addEventListener('click', async () => {
+    me = await G.generateIdentity();
+    $('myGlyph').innerHTML = await G.fingerprintGlyph(me.publicKey, { size: 120 });
+    $('myFp').textContent = me.fingerprint;
+    $('myPub').textContent = me.publicKey;
+    $('myKey').hidden = false;
+    $('genKey').textContent = 'Create a new key';
+    $('signHint').textContent = `(${me.fingerprint.slice(0, 13)}…)`;
+    $('sign').checked = true;
+  });
+  $('copyPub').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(me.publicKey); } catch { /* the key is visible to copy by hand */ }
+  });
+  $('saveSecret').addEventListener('click', () =>
+    download('genome-cipher.key', `# Genome Cipher secret key. Keep this private.\n# public: ${me.publicKey}\n${me.secret}\n`, 'text/plain'));
+  $('checkPub').addEventListener('input', async () => {
+    const v = $('checkPub').value.trim();
+    if (!v) { $('checkCard').hidden = true; setStatus($('checkStatus'), ''); return; }
+    try {
+      const k = await G.parsePublicKey(v);
+      $('checkGlyph').innerHTML = await G.fingerprintGlyph(v, { size: 120 });
+      $('checkFp').textContent = await fingerprintOf(k);
+      $('checkCard').hidden = false;
+      setStatus($('checkStatus'), me && me.publicKey === v ? 'This is your own key.' : 'Valid key. Compare the picture with its owner.', 'ok');
+    } catch (e) {
+      $('checkCard').hidden = true;
+      setStatus($('checkStatus'), e.message, 'bad');
+    }
+  });
+  async function fingerprintOf(k) {
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...k.xPublic, ...k.edPublic])));
+    let s = '';
+    for (let i = 0; i < 6; i++) for (let sh = 6; sh >= 0; sh -= 2) s += 'ACGT'[(h[i] >> sh) & 3];
+    return s.match(/.{6}/g).join('-');
   }
   $('go').addEventListener('click', run);
 
@@ -605,7 +837,7 @@
     setStatus($('labStatus'), 'Decoding the damaged copy…');
     $('repair').disabled = true;
     try {
-      const d = await G.decodeDetailed(state.mutated.sequence, $('key').value);
+      const d = await call('decodeDetailed', state.mutated.sequence, decodeKey($('key').value));
       const fixed = d.corrected.header + d.corrected.body;
       const what = d.kind === 'text' ? `“${d.text.length > 80 ? d.text.slice(0, 80) + '…' : d.text}”` : `${d.filename || 'the file'} (${fmt(d.bytes.length)} bytes)`;
       setStatus($('labStatus'), `Recovered ${what}. Repaired ${fixed} damaged byte${fixed === 1 ? '' : 's'}.`, 'ok');
