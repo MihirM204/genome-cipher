@@ -11,7 +11,7 @@ Genome Cipher does not invent cryptography. Every security property comes from s
 | Purpose | Primitive | Implementation |
 |---|---|---|
 | Encryption and integrity | AES-256-GCM | Web Crypto API / Python `cryptography` |
-| Passphrase stretching | scrypt (N = 2¹⁷, r = 8, p = 1 by default) | [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (independently audited) / Python `hashlib` |
+| Passphrase stretching | scrypt (N = 2¹⁷, r = 8, p = 1 by default) | [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (audited by Cure53 at v1.0.0 in 2022; 1.8.0 is used) / Python `hashlib` |
 | Public-key encryption | X25519 + HKDF-SHA256 | Web Crypto API / `cryptography` |
 | Signatures | Ed25519 | Web Crypto API / `cryptography` |
 | Quorum (k-of-n) | Shamir secret sharing over GF(2⁸) | Small, self-contained (`src/shamir.js`), tested against every subset |
@@ -34,14 +34,24 @@ These are design limits, documented in detail in [SPEC.md](SPEC.md#threat-model)
 
 ## How this project is tested
 
-- 68 JavaScript tests and 42 Python tests, including round trips, wrong keys, tampering, mutation repair and frequency analysis.
+- 81 JavaScript tests and 59 Python tests, including round trips, wrong keys, tampering, mutation repair and frequency analysis.
 - An **evolutionary, coverage-guided fuzzer** (`npm run fuzz`) breeds inputs that reach new code, and saves anything that crashes or runs slowly. CI runs it on every push.
 - **Fuzz tests** feed thousands of damaged, truncated and random inputs to the decoder. They check that it always fails with a `GenomeCipherError` and never crashes, and that a hostile header cannot demand excessive memory.
 - **Published test vectors** in [`test/vectors/`](test/vectors/). Both implementations must decode every one of them, and old vectors must keep decoding forever.
 - **Two independent implementations** (JavaScript and Python), checked against each other in both directions.
 
+## Fixed issues
+
+The 2.2.1 re-verification found and fixed these. Each now has a regression test.
+
+- **Python command line could write outside the current folder.** A message's stored file name such as `../../x` was used as given. It is now reduced to its last part, and existing files are never overwritten (the JavaScript CLI already did this).
+- **Signatures didn't cover the signer's encryption key.** Another recipient could swap the X25519 key shown next to a genuine signature. Signatures now cover it; older ones are reported as `legacy`.
+- **The exported `decodePool` (and Python `decode_gene`/`decode_pool`) skipped the expiry check.** They now enforce it like `decode`.
+- **The Python `keygen` created world-readable key files.** They are now created with permissions 600.
+- **A passphrase beginning with `gcshare1` was mistaken for quorum shares.** Only text in which every word is a well-formed share is treated as shares.
+
 ## Reporting a vulnerability
 
-Please **do not open a public issue** for security problems. Use GitHub's private vulnerability reporting instead (**Security → Report a vulnerability** on the repository). Include the steps to reproduce, and expect a reply within a week.
+Please **do not open a public issue** for security problems. Use GitHub's private vulnerability reporting instead (**Security → Report a vulnerability** on the repository; the owner must first switch it on under **Settings → Code security**). Include the steps to reproduce, and expect a reply within a week.
 
 Please don't test against other people's data.

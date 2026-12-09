@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "genome-cipher"
-version = "2.2.0"
+version = "2.2.1"
 description = "Encryption that lives in DNA: secret genes, messages hidden in real proteins, and fountain-coded oligo pools for DNA storage."
 readme = "README.md"
 license = { text = "MIT" }

@@ -9,7 +9,7 @@
 
 import { encodeGene, decodeGene, inspectGene, isGene, GENE_DEFAULTS } from './gene.js';
 import { hideInGene, revealFromGene, glowCapacity, translate, resolveProtein } from './glow.js';
-import { encodePool, decodePool, simulateSequencing, looksLikePool, parseRead, POOL, OLIGO_LENGTH } from './pool.js';
+import { encodePool, decodePool as decodePoolRaw, simulateSequencing, looksLikePool, parseRead, POOL, OLIGO_LENGTH } from './pool.js';
 import { cleanSequence, gcContent, readWatermark, parseRecords } from './sequence.js';
 import { credsFrom, createQuorum } from './envelope.js';
 import { GenomeCipherError } from './errors.js';
@@ -34,7 +34,12 @@ export {
   RESTRICTION_SITES,
 } from './sequence.js';
 export { hideInGene, revealFromGene, glowCapacity, translate } from './glow.js';
-export { encodePool, decodePool, simulateSequencing, POOL, OLIGO_LENGTH } from './pool.js';
+export { encodePool, simulateSequencing, POOL, OLIGO_LENGTH } from './pool.js';
+
+/** Decode an oligo pool's reads. Same checks as decodeDetailed, including expiry. */
+export async function decodePool(reads, key) {
+  return decodeDetailed(Array.isArray(reads) ? reads.join('\n') : reads, { ...credsFrom(key), mode: 'pool' });
+}
 
 export const VERSION = 2;
 export const DEFAULTS = GENE_DEFAULTS;
@@ -126,7 +131,7 @@ export async function decodeDetailed(text, key) {
 
 async function decodeAny(text, creds) {
   const mode = creds.mode || detectMode(text);
-  if (mode === 'pool') return decodePool(text, creds);
+  if (mode === 'pool') return decodePoolRaw(text, creds);
   if (mode === 'gene') return decodeGene(text, creds);
   if (mode === 'glow') {
     const g = { kdf: creds.kdf, scryptLogN: creds.scryptLogN, iterations: creds.iterations };

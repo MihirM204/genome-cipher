@@ -349,7 +349,10 @@ def to_payload(data, filename=None):
     return (KIND_FILE, data, filename) if filename else (KIND_BYTES, data, None)
 
 
-def _sig_message(header: bytes, body: bytes) -> bytes:
+def _sig_message(header: bytes, body: bytes, signer_x: bytes = None) -> bytes:
+    """'sig2' also covers the signer's X25519 key; 'sig' is the older form, still verified."""
+    if signer_x is not None:
+        return b"genome-cipher/v2/sig2" + header + body + signer_x
     return b"genome-cipher/v2/sig" + header + body
 
 
@@ -416,7 +419,7 @@ def seal(kind: int, data: bytes, filename=None, *, passphrase=None, recipients=N
     frame = body
     if signer:
         priv = serialization.load_der_private_key(signer["ed_priv"], None)
-        frame += signer["x_pub"] + signer["ed_pub"] + priv.sign(_sig_message(header, body))
+        frame += signer["x_pub"] + signer["ed_pub"] + priv.sign(_sig_message(header, body, signer["x_pub"]))
     if pad > 1:
         frame += os.urandom(-len(frame) % pad)
     return header, aes_encrypt(aes_key, nonce, header, frame), struct_key
@@ -522,12 +525,17 @@ def open_payload(h: dict, aes_key: bytes, ciphertext: bytes) -> dict:
     if signed:
         blk = buf[body : body + SIG_BLOCK]
         x_pub, ed_pub, sig = blk[:32], blk[32:64], blk[64:]
-        try:
-            Ed25519PublicKey.from_public_bytes(ed_pub).verify(sig, _sig_message(h["bytes"], buf[:body]))
-            valid = True
-        except InvalidSignature:
-            valid = False
-        res["signature"] = {"valid": valid, "publicKey": format_public_key(x_pub, ed_pub), "fingerprint": _fingerprint(x_pub, ed_pub)}
+        verifier = Ed25519PublicKey.from_public_bytes(ed_pub)
+        valid, legacy = False, False
+        for message, is_legacy in ((_sig_message(h["bytes"], buf[:body], x_pub), False), (_sig_message(h["bytes"], buf[:body]), True)):
+            try:
+                verifier.verify(sig, message)
+                valid, legacy = True, is_legacy
+                break
+            except InvalidSignature:
+                continue
+        res["signature"] = {"valid": valid, "legacy": legacy, "publicKey": format_public_key(x_pub, ed_pub),
+                            "fingerprint": _fingerprint(x_pub, ed_pub)}
     if res["kind"] == "text":
         res["text"] = res["bytes"].decode()
     return res

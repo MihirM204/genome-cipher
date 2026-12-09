@@ -246,6 +246,7 @@ const commands = {
     if (r.report) say(`Reads: ${r.report.reads} (${r.report.usable} usable, ${r.report.recoveredByConsensus} rescued by consensus) → ${r.report.uniqueOligos} distinct oligos`);
     if (r.signature) {
       say(`${r.signature.valid ? 'Valid' : 'INVALID'} signature from ${r.signature.fingerprint}\n  ${r.signature.publicKey}`);
+      if (r.signature.legacy) say('  (older signature format: the encryption key shown is not covered by it; check the fingerprint)');
       say(await gc.fingerprintArt(r.signature.publicKey));
     }
     if (r.quorum) {
@@ -337,6 +338,14 @@ async function main() {
   const fn = commands[command];
   if (!fn) fail(`unknown command "${command}". Run genome-cipher --help`);
   await fn();
+}
+
+// Exit quietly if whatever we're writing to stops reading (e.g. "| head").
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (e) => {
+    if (e.code === 'EPIPE') process.exit(0);
+    throw e;
+  });
 }
 
 main().catch((e) => fail(e.message));

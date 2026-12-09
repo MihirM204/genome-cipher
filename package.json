@@ -1,6 +1,6 @@
 {
   "name": "genome-cipher",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Encryption that lives in DNA: secret genes, messages hidden in real proteins, and fountain-coded DNA storage pools. AES-256-GCM, X25519, Ed25519.",
   "type": "module",
   "main": "./src/index.js",
@@ -42,7 +42,7 @@
   "author": "Mihir Mahale",
   "license": "MIT",
   "devDependencies": {
-    "esbuild": "^0.24.0"
+    "esbuild": "0.25.0"
   },
   "dependencies": {
     "@noble/hashes": "1.8.0"

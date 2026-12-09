@@ -740,7 +740,7 @@
   async function showSigner(sig) {
     const svg = await G.fingerprintGlyph(sig.publicKey, { size: 64 });
     const mine = me && me.publicKey === sig.publicKey;
-    $('signerBox').innerHTML = `${svg}<div class="who"><strong>${sig.valid ? 'Signed' : 'Signature INVALID'}</strong>${mine ? ' by you' : ''}<br><span class="fp">${esc(sig.fingerprint)}</span><br><span class="hint">Compare this picture with the sender's.</span></div>`;
+    $('signerBox').innerHTML = `${svg}<div class="who"><strong>${sig.valid ? 'Signed' : 'Signature INVALID'}</strong>${mine ? ' by you' : ''}<br><span class="fp">${esc(sig.fingerprint)}</span><br><span class="hint">${sig.legacy ? 'Older signature format: the key shown is not fully covered. Compare fingerprints carefully.' : "Compare this picture with the sender's."}</span></div>`;
     $('signerBox').hidden = false;
   }
 

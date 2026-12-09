@@ -16,11 +16,11 @@ from .core import (
     GenomeCipherError, generate_identity, parse_identity, parse_public_key, public_key_of, clean_sequence,
     read_watermark, to_fasta, parse_records, gc_content, reverse_complement, CODON_TO_AA, AA_TO_CODONS,
 )
-from .gene import encode_gene, decode_gene, inspect_gene, is_gene
+from .gene import encode_gene, decode_gene as _decode_gene, inspect_gene, is_gene
 from .glow import hide_in_gene, reveal_from_gene, glow_capacity, translate, PROTEINS
-from .pool import encode_pool, decode_pool, pool_fasta, parse_read, looks_like_pool, prng, degree_cdf, neighbors
+from .pool import encode_pool, decode_pool as _decode_pool, pool_fasta, parse_read, looks_like_pool, prng, degree_cdf, neighbors
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 
 def encode_quorum(data, threshold: int, shares: int, *, mode="gene", **opts):
@@ -66,7 +66,7 @@ def detect_mode(text: str):
 def _creds(key, identity, shares):
     if isinstance(key, str) and "GC-SECRET-1-" in key:
         return Credentials(identity=key, shares=shares)
-    if isinstance(key, str) and key.strip().startswith("gcshare1"):
+    if isinstance(key, str) and key.split() and all(t.startswith("gcshare1") and len(t) == 76 for t in key.split()):
         return Credentials(shares=key.split())
     if isinstance(key, (list, tuple)):
         return Credentials(shares=key)
@@ -79,9 +79,9 @@ def decode_detailed(text: str, key=None, *, identity=None, shares=None, iteratio
     creds = _creds(key, identity, shares)
     mode = mode or detect_mode(text)
     if mode == "pool":
-        r = decode_pool(text, creds)
+        r = _decode_pool(text, creds)
     elif mode == "gene":
-        r = decode_gene(text, creds)
+        r = _decode_gene(text, creds)
     elif mode == "glow":
         g = {k: v for k, v in {"iterations": iterations, "scrypt_log_n": scrypt_log_n, "kdf": kdf}.items() if v}
         return reveal_from_gene(text, creds.passphrase, **g)
@@ -127,3 +127,13 @@ __all__ = [
     "translate", "encode_pool", "decode_pool", "pool_fasta", "to_fasta", "read_watermark", "reverse_complement",
     "GenomeCipherError", "PROTEINS", "encode_quorum", "parse_share", "Credentials", "CODON_TO_AA", "AA_TO_CODONS", "prng", "degree_cdf", "neighbors",
 ]
+
+
+def decode_gene(text, key=None, **kw) -> dict:
+    """Decode a gene. Same checks as decode_detailed, including expiry."""
+    return decode_detailed(text, key, mode="gene", **kw)
+
+
+def decode_pool(reads, key=None, **kw) -> dict:
+    """Decode an oligo pool's reads (text or a list). Same checks as decode_detailed, including expiry."""
+    return decode_detailed("\n".join(reads) if isinstance(reads, list) else reads, key, mode="pool", **kw)

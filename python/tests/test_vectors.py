@@ -8,7 +8,7 @@ import pytest
 import genome_cipher as gc
 
 VEC = pathlib.Path(__file__).resolve().parents[2] / "test" / "vectors"
-CASES = [(f, v) for f in ("legacy.json", "current.json") for v in json.loads((VEC / f).read_text())["vectors"]]
+CASES = [(f.name, v) for f in sorted(VEC.glob("*.json")) for v in json.loads(f.read_text())["vectors"]]
 
 
 @pytest.mark.parametrize("file,v", CASES, ids=[f"{f}: {v['name']}" for f, v in CASES])

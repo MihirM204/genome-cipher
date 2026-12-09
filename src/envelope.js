@@ -127,8 +127,15 @@ function buildFrame(kind, data, filename, pad, sigLen, compressed, expiresAt) {
   return { buf, body };
 }
 
-function sigMessage(header, frameBody) {
-  return concat(utf8('genome-cipher/v2/sig'), header, frameBody);
+/**
+ * What a signature covers. "sig2" (2.2.1+) also covers the signer's X25519 key,
+ * so nobody holding the message key can swap in a different encryption key
+ * next to a genuine signature. "sig" is the older form, still verified.
+ */
+function sigMessage(header, frameBody, signerX) {
+  return signerX
+    ? concat(utf8('genome-cipher/v2/sig2'), header, frameBody, signerX)
+    : concat(utf8('genome-cipher/v2/sig'), header, frameBody);
 }
 
 /**
@@ -210,7 +217,7 @@ export async function seal(payload, o) {
   const expiresAt = parseExpiry(o.expires);
   const { buf, body } = buildFrame(payload.kind, data, payload.filename, o.pad ?? 64, signer ? SIG_BLOCK : 0, compressed, expiresAt);
   if (signer) {
-    const sig = await ed25519Sign(signer.edPrivate, sigMessage(header, buf.subarray(0, body)));
+    const sig = await ed25519Sign(signer.edPrivate, sigMessage(header, buf.subarray(0, body), signer.xPublic));
     buf.set(concat(signer.xPublic, signer.edPublic, sig), body);
   }
   const ciphertext = await aesEncrypt(aesKey, nonce, header, buf);
@@ -283,9 +290,17 @@ export async function openPayload(h, aesKey, ciphertext) {
     const blk = buf.subarray(body, body + SIG_BLOCK);
     const xPub = blk.slice(0, 32);
     const edPub = blk.slice(32, 64);
-    const valid = await ed25519Verify(edPub, blk.slice(64), sigMessage(h.bytes, buf.subarray(0, body)));
+    const sigBytes = blk.slice(64);
+    const frameBody = buf.subarray(0, body);
+    let valid = await ed25519Verify(edPub, sigBytes, sigMessage(h.bytes, frameBody, xPub));
+    let legacy = false;
+    if (!valid && (await ed25519Verify(edPub, sigBytes, sigMessage(h.bytes, frameBody)))) {
+      valid = true;
+      legacy = true; // older signature: the encryption key shown beside it is not covered
+    }
     result.signature = {
       valid,
+      legacy,
       publicKey: await formatPublicKey(xPub, edPub),
       fingerprint: await fingerprint(xPub, edPub),
     };
@@ -309,7 +324,9 @@ export function toPayload(input, filename) {
 export function credsFrom(keyOrOpts) {
   if (typeof keyOrOpts === 'string') {
     if (keyOrOpts.includes('GC-SECRET-1-')) return { identity: keyOrOpts };
-    if (keyOrOpts.trim().startsWith(SHARE_PREFIX)) return { shares: keyOrOpts.split(/\s+/).filter(Boolean) };
+    const tokens = keyOrOpts.trim().split(/\s+/);
+    // Shares only if every token looks like one; otherwise it's a passphrase that happens to start that way.
+    if (tokens.every((t) => t.startsWith(SHARE_PREFIX) && t.length === SHARE_PREFIX.length + 68)) return { shares: tokens };
     return { passphrase: keyOrOpts };
   }
   if (Array.isArray(keyOrOpts)) return { shares: keyOrOpts };

@@ -97,7 +97,7 @@ Give the passphrase with `--key-file <file>`, the `GENOME_CIPHER_KEY` environmen
 
 ## Library (JavaScript)
 
-Works in Node 20.12+ and modern browsers. Passphrase modes need Chrome 103+, Firefox 113+ or Safari 16.4+; public keys and signatures also need X25519/Ed25519 support (Chrome 137+, Firefox 129+, Safari 17+). It uses the Web Crypto API plus one small, audited dependency ([`@noble/hashes`](https://github.com/paulmillr/noble-hashes), for scrypt).
+Works in Node 20.12+ and modern browsers. Passphrase modes need Chrome 103+, Firefox 113+ or Safari 16.4+; public keys and signatures also need X25519/Ed25519 support (Chrome 137+, Firefox 130+, Safari 17+). It uses the Web Crypto API plus one small dependency, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes), for scrypt. Cure53 independently audited that library (version 1.0.0, January 2022, scrypt in scope); this project pins 1.8.0.
 
 ```js
 import * as gc from 'genome-cipher';
@@ -143,7 +143,7 @@ await gc.encode(fileBytes, 'pw', { mode: 'pool', filename: 'photo.jpg' });
 
 **Encode options:** `mode`, `recipients`, `quorum` (`{ threshold, shares }`; use `encodeDetailed` to receive the shares), `expires` (a date, ISO string, milliseconds, or `'7d'`-style duration), `signWith`, `scryptLogN` (10–20, default 17 = 128 MB), `kdf` (`'pbkdf2'` with `iterations`, for compatibility), `compress` (default on), `hideRecipientCount` (default on), `ecc` (gene, default 16), `pad` (default 64), `watermark`, `format` (`'raw'` or `'fasta'` for gene; `'fasta'` or `'csv'` for pool), `filename`, `protein` (glow), `redundancy` (pool, default 0.5).
 
-**Decode options** (when the key is an object): `passphrase`, `identity`, `shares`, `allowExpired`, plus `scryptLogN`/`iterations` for glow mode. The result includes `signature`, `quorum` (shares used, bad shares) and `expiresAt` when present.
+**Decode options** (when the key is an object). Every decode function, including `decodePool`, enforces expiry dates: `passphrase`, `identity`, `shares`, `allowExpired`, plus `scryptLogN`/`iterations` for glow mode. The result includes `signature` (`valid`, `publicKey`, `fingerprint`, and `legacy: true` for signatures made before 2.2.1, which don't cover the signer's encryption key), `quorum` (shares used, bad shares) and `expiresAt` when present.
 
 **Errors** are `GenomeCipherError` with a `code`: `INPUT`, `FORMAT`, `KEY`, `CAPACITY`, `CORRUPT`, `AUTH_FAILED`, `EXPIRED`, `NEEDS_PASSPHRASE`, `NEEDS_IDENTITY` or `NEEDS_SHARES`.
 
@@ -172,7 +172,7 @@ gc.encode("meet 9pm", "pw", mode="glow")
 gc.encode(b"...", "pw", mode="pool")
 ```
 
-Options use Python names: `scrypt_log_n`, `kdf`, `compress`, `hide_recipient_count`. There is also a small command line: `python -m genome_cipher encode | decode | keygen | inspect`. The sequencing simulator and `mutate` are JavaScript-only.
+Options use Python names: `scrypt_log_n`, `kdf`, `compress`, `hide_recipient_count`. There is also a small command line: `python -m genome_cipher encode | decode | keygen | inspect`, where `decode` takes `--identity`, `--share` (repeatable) and `--allow-expired`. The sequencing simulator and `mutate` are JavaScript-only.
 
 ## How well pool mode recovers data
 
@@ -181,16 +181,16 @@ These results come from the built-in sequencing simulator. "Large" is a 720-byte
 | Conditions | Large pool | Small pool |
 |---|---|---|
 | 5× coverage, 0.5% substitutions, 0.05% insertions/deletions, 2% fragments lost | 20 / 20 | 40 / 40 |
-| 3× coverage, 1% substitutions, 0.2% insertions, 0.2% deletions, 10% lost | 20 / 20 | 40 / 40 |
+| 3× coverage, 1% substitutions, 0.2% insertions, 0.2% deletions, 10% lost | 20 / 20 | 39 / 40 |
 | 8× coverage, 3% substitutions, 1% insertions, 1% deletions (nanopore-like) | 20 / 20 | 40 / 40 |
 
-With no read errors, a pool decodes from a random 1.3× the minimum number of fragments: 0 failures in 300 trials. A 200 KB file encodes in about 2 seconds and decodes in about 8. These are simulations, not lab results.
+With no read errors, a pool decodes from a random 1.3× the minimum number of fragments: 0 failures in 300 trials. A 200 KB file encodes in about 2 seconds and decodes in about 12. These are simulations, not lab results, and results vary slightly from run to run (the harsh small-pool case has measured both 39 and 40 out of 40).
 
 ## Development
 
 ```bash
 npm install
-npm test             # 68 JavaScript tests, including fuzzing and the published test vectors
+npm test             # 81 JavaScript tests, including fuzzing, regressions and the published test vectors
 npm run fuzz         # evolutionary, coverage-guided fuzzer (see below)
 npm run test:cross   # JavaScript ↔ Python compatibility (needs Python 3.9+ and `pip install cryptography pytest`)
 npm run build        # bundles the library into docs/index.html
@@ -199,7 +199,7 @@ node scripts/make-vectors.js   # regenerate test/vectors/current.json (legacy.js
 
 **Evolutionary fuzzer.** `scripts/evolve-fuzz.js` takes its cue from Michael Conrad's EVOLVE, described in Janine Benyus's *Biomimicry*. A population of inputs mutates and recombines, and V8's built-in coverage measures which code each one reaches. Inputs that reach new code survive and breed. Anything that crashes the decoder, or takes longer than the time budget, is saved to `fuzz-findings/`. A 120-generation run (2,408 inputs) reached 484 code blocks with no crashes. The slowest input, a damaged fragment pool, took about 1.3 seconds. CI runs a short session on every push.
 
-**Test vectors.** `test/vectors/legacy.json` and `current.json` hold sequences with their keys and expected plaintext. Any implementation of [SPEC.md](SPEC.md) should decode all of them; the JavaScript and Python test suites both check this.
+**Test vectors.** Each file in `test/vectors/` holds sequences with their keys and expected plaintext: `legacy*.json` (never changed, so old messages keep decoding) and `current.json` (regenerated by `scripts/make-vectors.js`). Any implementation of [SPEC.md](SPEC.md) should decode all of them; the JavaScript and Python test suites both check this.
 
 To publish the demo, go to **Settings → Pages → Deploy from a branch → `main` / `docs`**.
 
@@ -214,8 +214,8 @@ src/consensus.js  read clustering and alignment consensus
 src/code.js       genetic code  src/rs.js        Reed-Solomon
 src/crypto.js     Web Crypto wrappers
 src/sequence.js   FASTA/FASTQ, watermark, checks
-python/           Python port and its tests
 src/shamir.js     quorum secret sharing  src/glyph.js  key pictures
+python/           Python port and its tests
 scripts/          demo build, test vectors, evolutionary fuzzer
 test/             JavaScript tests, fuzz tests, test vectors, cross-language tests
 bin/              command line

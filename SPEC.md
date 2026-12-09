@@ -138,8 +138,10 @@ Call the first `7 + m + (8 if expiring) + len` bytes the frame **body**. The sig
 
 ```
 signer X25519 public (32) || signer Ed25519 public (32) ||
-Ed25519-Sign("genome-cipher/v2/sig" || header || body) (64)
+Ed25519-Sign("genome-cipher/v2/sig2" || header || body || signer X25519 public) (64)      (2.2.1)
 ```
+
+The signature covers the signer's X25519 key too, so nobody who holds the message key (for example, another recipient) can swap in a different encryption key next to a genuine signature. Before 2.2.1, signatures covered `"genome-cipher/v2/sig" || header || body` only. Readers try the 2.2.1 form first, then the older one; a signature that verifies only in the older form is reported as valid but **legacy**, meaning the X25519 key shown beside it is not authenticated. New signatures never verify in the older form, so they cannot be downgraded.
 
 Readers report the signer's public key and whether the signature is valid. Deciding whether to trust that key is up to the reader.
 
@@ -313,7 +315,7 @@ The body starts at base 252. Keys come from PBKDF2 as in v2 passphrase mode. The
 - **Undetected tampering:** any change that error correction cannot undo fails authentication.
 - **Spotting repeated messages:** fresh salt and nonce, random synonymous codons, random padding.
 - **Learning exact length:** gene and pool frames are padded to 64 bytes by default.
-- **Sender forgery** (when signed): Ed25519 over the header and frame body.
+- **Sender forgery** (when signed): Ed25519 over the header, frame body and the signer's encryption key.
 - **Substitutions:** gene mode repairs up to `ecc/2` bad bytes per 255-byte codeword, and the header up to 4 (preamble) and 8 per codeword. Pool mode tolerates lost oligos, substitutions, single insertions or deletions per read, and noisier reads through consensus.
 
 **Does not protect against**
